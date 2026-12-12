@@ -3,7 +3,7 @@
 给 [pi](https://github.com/earendil-works/pi-coding-agent) 做的本地桌面工作台：**会话列表 + 聊天为主**，桌宠独立运行但由它开关和设置。
 
 > 仓库：<https://github.com/GAS-creater/pi-desktop>
-> 状态：v0.3 —— 原生窗口壳 + 桌宠联动 + 打包成单文件 exe
+> 状态：v0.5 —— 两个项目合并到一个目录；桌宠回归原版 pet.ps1（完整动画）
 > 预览图：`D:\pi-desktop\预览\`
 
 ---
@@ -197,8 +197,13 @@ D:\pi-desktop\              # Windows 侧部署
 
 ## 和桌宠项目的关系
 
-- 桌宠：`D:\pi-pet`（PowerShell + WinForms，独立进程，不改）
-- 扩展：`~/.pi/agent/extensions/pi-pet`（写 `state.json`，两个客户端共用）
-- 状态文件：`D:\pi-pet\state.json` / `skins.json` / `quit.flag`
+桌宠已并入本项目的 `pet/` 目录（原 `D:\pi-pet`），仍然是独立的 PowerShell 进程：
+
+- 脚本：`D:\pi-desktop\pet\pet.ps1`（PowerShell + WinForms，未改动）
+- 素材：`D:\pi-desktop\pet\skins\`（8 套）
+- 扩展：`~/.pi/agent/extensions/pi-pet`（写 `state.json`）
+- 状态：`D:\pi-desktop\pet\state.json` / `skins.json` / `quit.flag`
+
+**为什么不用 WebView 渲染桌宠**：试过 Win32 分层窗口方案，能透明，但会丢掉注视/拖拽挣扎/气泡抖动，缩放后边缘还会发虚。原版 pet.ps1 的透明窗口 + 逐像素 alpha 已经是最优解，所以保留。
 
 本项目的定位是**第二客户端**：终端 TUI 仍然可用，GUI 是并行的另一种入口，两者共用同一份 pi 配置和同一个桌宠。

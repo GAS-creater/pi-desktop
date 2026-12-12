@@ -14,7 +14,7 @@ const IS_WSL = existsSync("/mnt/c/Windows");
 const PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 const PS_WIN = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
-const STATE_DIR_WSL = process.env.PI_PET_DIR || "/mnt/d/pi-pet";
+const STATE_DIR_WSL = process.env.PI_PET_DIR || "/mnt/d/pi-desktop/pet";
 const STATE_DIR_WIN = STATE_DIR_WSL
   .replace(/^\/mnt\/([a-z])\/(.*)$/, (_m, d, rest) => `${d.toUpperCase()}:\\${rest.replace(/\//g, "\\")}`);
 const petScriptWin = `${STATE_DIR_WIN}\\pet.ps1`;

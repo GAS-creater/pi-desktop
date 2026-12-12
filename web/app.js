@@ -1246,7 +1246,11 @@ function bind() {
   setInterval(() => { if (document.visibilityState === "visible") refreshCtx(); }, 3000);
 
   // 打开应用自动显示桌宠（后端无控制台窗口）
-  // 桌宠现在是进程内的透明窗口，由 Python 壳直接管理，前端不再拉起外部进程
-  window.__petAuto = "embedded";
-  petRefresh();
+  // 打开应用时确保桌宠在跑（PowerShell 进程，无控制台窗口）
+  if (S.settings?.pet?.autoStart !== false) {
+    api("/api/pet")
+      .then((p) => { if (!p.running) return api("/api/pet/start", { method: "POST", body: {} }); })
+      .then(() => setTimeout(petRefresh, 1500))
+      .catch(() => {});
+  }
 })();

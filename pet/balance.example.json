@@ -1,0 +1,27 @@
+{
+  "_说明": "复制本文件为 D:\\pi-pet\\balance.json，填入自己的 key（apiKey 为空或 disabled=true 的条目会被跳过）。balance.json 含密钥，不要提交到 git。左键单击桌宠即可查询；改完保存即时生效，无需重启桌宠。",
+  "providers": [
+    {
+      "name": "DeepSeek",
+      "type": "deepseek",
+      "apiKey": "",
+      "baseUrl": "https://api.deepseek.com"
+    },
+    {
+      "_备注": "type=json 用于任意返回 JSON 的余额接口；amountPath 支持 a.b[0].c 点分路径，不写则自动探测 balance/quota/remaining 等常见字段；scale 可做单位换算（如 one-api quota -> 美元 用 0.000002）。默认 disabled，按需改 false。",
+      "name": "中转站示例",
+      "type": "json",
+      "disabled": true,
+      "url": "https://example.com/api/user/self",
+      "apiKey": "",
+      "authHeader": "Authorization",
+      "authPrefix": "Bearer ",
+      "amountPath": "data.balance",
+      "currencyPath": "data.currency",
+      "scale": 1,
+      "unit": "元",
+      "label": "余额",
+      "extraPath": ""
+    }
+  ]
+}

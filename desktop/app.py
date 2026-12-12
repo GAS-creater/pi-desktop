@@ -38,7 +38,6 @@ except Exception:
     pass
 
 import webview
-from pet_window import PetWindow
 
 PORT = int(os.environ.get("PI_DESK_PORT", "8899"))
 HOST = "127.0.0.1"
@@ -241,18 +240,6 @@ def main():
         if not wait_healthy():
             log("服务 40 秒内没起来，仍然打开窗口（会显示连接失败）")
 
-    # 桌宠窗口：独立线程 + 分层窗口（真正透明，可全屏拖动）
-    if os.environ.get("PI_DESK_NO_PET") != "1":
-        try:
-            pet_dir = os.environ.get("PI_PET_DIR", r"D:\pi-pet")
-            pw = PetWindow(pet_dir, f"http://127.0.0.1:{PORT}",
-                           skin=(config_pet_skin() or ""),
-                           scale=float(os.environ.get("PI_PET_SCALE", "0.72")))
-            threading.Thread(target=pw.start, daemon=True).start()
-            log("桌宠窗口已启动")
-            time.sleep(0.6)
-        except Exception as e:
-            log("桌宠窗口启动失败:", e)
 
     w, h, x, y = load_geom()
     aw, ah, scale = work_area()
