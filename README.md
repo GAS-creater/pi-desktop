@@ -93,7 +93,8 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 ### Windows 原生窗口（主力）
 
 ```
-双击 D:\pi-desktop\启动 pi-desktop.vbs
+双击 D:\桌面图标\pi-desktop.lnk
+（或直接运行 D:\pi-desktop\release\pi-desktop.exe）
 ```
 
 一次双击的完整链路：
@@ -122,6 +123,21 @@ npm start                                   # 只起后端
 > 后端在 WSL 里常驻；关窗口不会停它。WSL 重启后壳会重新拉起。
 
 ---
+
+## 打包
+
+```bash
+# 在 Windows 上（PyInstaller 已装）
+cd D:\pi-desktop
+D:\python\python.exe -m PyInstaller --noconfirm --onefile --windowed \
+  --icon="D:\pi-pet\pet.ico" \
+  --add-data "D:\python\Lib\site-packages\webview\lib;webview\lib" \
+  --name pi-desktop --distpath "D:\pi-desktop\dist" --workpath "D:\pi-desktop\build" \
+  desktop\app.py
+```
+
+产物：`dist\pi-desktop.exe`（约 12MB，自带 Python 运行时，不需要 `D:\python`）。
+发布包：`release\pi-desktop.exe` + `启动说明.txt`，压缩为 `pi-desktop-v0.3-win64.zip`。
 
 ## 目录
 
@@ -165,7 +181,8 @@ D:\pi-desktop\              # Windows 侧部署
 11. **VBS 的 `Run(..., 0, ...)` 会把 WebView2 窗口也隐藏**：windowStyle 必须给 1。`pythonw` 本身没有控制台，不会闪黑框。
 12. **任务栏图标要设 AppUserModelID**：只设 `Form.Icon` 不够，任务栏仍显示 `pythonw.exe` 的 Python 图标。需要 `SetCurrentProcessExplicitAppUserModelID` + `WM_SETICON`（ICON_BIG/ICON_SMALL）。
 13. **`CopyFromScreen` 截不到 WebView2**：硬件合成层用 GDI 截屏是全黑。自测要截真实窗口时用 `PrintWindow(hwnd, hdc, 2)`（PW_RENDERFULLCONTENT）。
-14. **流式渲染不能每个 delta 都重建 DOM**：改为 rAF 合并 + 工具卡只插入不重建 + 历史消息用 DocumentFragment 批量插入。
+14. **`WM_SETICON` 不能在 `shown` 回调里同步调用**：`SendMessage` 会阻塞 WebView2 初始化，表现为窗口白屏、前端一个请求都不发。改成延迟 1.5 秒在线程里设置。
+15. **流式渲染不能每个 delta 都重建 DOM**：改为 rAF 合并 + 工具卡只插入不重建 + 历史消息用 DocumentFragment 批量插入。
 
 ---
 
