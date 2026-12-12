@@ -1,0 +1,45 @@
+pi desktop —— pi 的桌面工作台 + 桌宠
+====================================
+
+双击 pi-desktop.exe。一个程序做两件事：
+  1. 主窗口：会话列表 + 聊天（WebView2 原生窗口）
+  2. 桌宠：原来的 pet.ps1（PowerShell），由程序自动拉起，无控制台窗口
+
+首次启动 5-10 秒（WSL 冷启动），之后约 3 秒。
+
+目录结构
+--------
+D:\pi-desktop\
+├─ pi-desktop.exe       主程序（也可以放 release\ 里）
+├─ desktop\             Python 壳
+├─ pet\                 桌宠（pet.ps1 + 8 套皮肤）
+├─ release\             发布版
+└─ 预览\                截图
+
+桌宠功能（原版完整保留）
+------------------------
+- 9 种状态动画 + 16 向注视（跟随鼠标）
+- 拖拽时"被拎起来"的挣扎动画
+- 单击查 API 余额、双击换皮肤、右键菜单
+- 毛玻璃状态气泡
+- 空闲/报错抖动
+
+依赖
+----
+- Windows 10/11 + WSL2（Ubuntu 里装好 pi）
+- WebView2 Runtime（Win11 自带）
+
+配置文件
+--------
+%APPDATA%\pi-desktop\
+  window.json   主窗口位置
+  app.log       主程序日志
+D:\pi-desktop\pet\
+  state.json    pi 状态（扩展写入）
+  skins.json    当前皮肤
+  pet.log       桌宠日志
+
+快捷键
+------
+Ctrl +/-/0   调字号
+Esc          关设置 / 文件面板

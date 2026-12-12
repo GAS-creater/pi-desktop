@@ -91,11 +91,12 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 
 ## 下载
 
-Windows 免安装版见 [Releases](https://github.com/GAS-creater/pi-desktop/releases)：
-`pi-desktop-v0.3-win64.zip`（12MB，解压后双击 `pi-desktop.exe`，不需要 Python）。
+Windows 免安装版（12MB，解压后双击 `pi-desktop.exe`，不需要 Python）：
+
+**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v0.5-win64.zip>**
 
 > 需要 WSL2 + Ubuntu 里装好 pi，以及 WebView2 Runtime（Win11 自带）。
-> 桌宠可选，没有 `D:\pi-pet` 就只是没有桌宠。
+> 桌宠素材已随包提供；想用自己的皮肤放进 `D:\pi-desktop\pet\skins\`。
 
 ## 跑起来
 
