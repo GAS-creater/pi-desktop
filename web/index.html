@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi desktop</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <aside class="sidebar" id="sidebar">
+    <div class="side-head">
+      <div class="brand">
+        <span class="brand-mark"></span>
+        <span>pi desktop</span>
+      </div>
+      <div class="head-actions">
+        <button id="newChat" class="icon-btn" title="新对话">＋</button>
+        <button id="manageBtn" class="icon-btn" title="管理对话">⋯</button>
+      </div>
+    </div>
+
+    <div class="search-row">
+      <input id="search" type="search" placeholder="搜索会话" autocomplete="off">
+    </div>
+
+    <nav id="sessions" class="sessions" aria-label="会话列表"></nav>
+
+    <div class="side-foot">
+      <button id="petPanelBtn" class="foot-row" title="展开桌宠设置">
+        <span class="dot" id="petDot"></span>
+        <span class="foot-name">桌宠</span>
+        <span class="foot-state" id="petStateText">未连接</span>
+        <span class="switch mini" id="petToggle" role="switch" aria-checked="false" title="开关桌宠">
+          <span class="knob"></span>
+        </span>
+      </button>
+      <button id="openSettings" class="foot-row plain" title="设置">
+        <span class="foot-ico">⚙</span>
+        <span class="foot-name">设置</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="resizer v" id="sbResize" title="拖动调整宽度"></div>
+
+  <main class="chat">
+    <header class="topbar">
+      <button id="toggleSidebar" class="icon-btn ghost" title="收起侧栏">☰</button>
+      <div class="path" id="cwdPath">—</div>
+      <div class="controls">
+        <span class="conn" id="conn"><i></i>连接中</span>
+        <select id="modelSelect" class="mini-select" title="模型"></select>
+        <select id="thinkingSelect" class="mini-select" title="思考等级">
+          <option value="off">思考 off</option>
+          <option value="low">思考 low</option>
+          <option value="medium">思考 medium</option>
+          <option value="high">思考 high</option>
+          <option value="max">思考 max</option>
+        </select>
+        <span class="token-hint" id="tokenHint"></span>
+        <button id="themeBtn" class="icon-btn ghost" title="切换深浅色">◐</button>
+      </div>
+    </header>
+
+    <div class="chat-body">
+      <div class="messages-bg" id="messagesBg"></div>
+      <section class="messages" id="messages">
+        <div class="empty" id="empty">
+          <div class="empty-mark"></div>
+          <h1>开始一段对话</h1>
+          <p>这个窗口直接驱动本机的 pi 会话，工具调用与桌宠状态同步。</p>
+        </div>
+      </section>
+    </div>
+
+    <footer class="composer">
+      <div class="composer-box">
+        <div class="attachments" id="attachments"></div>
+        <textarea id="input" rows="1" placeholder="给 pi 发消息…（Enter 发送，Shift+Enter 换行，可拖入文件）"></textarea>
+        <div class="composer-bar">
+          <div class="left-tools">
+            <button id="attachBtn" class="tool-btn" title="导入文件">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5l0 14"/><path d="M18 11l-6 -6"/><path d="M6 11l6 -6"/>
+              </svg>
+            </button>
+            <input type="file" id="filePicker" multiple hidden>
+            <div class="ctx-ring" id="ctxRing" title="上下文占用">
+              <svg viewBox="0 0 20 20" width="19" height="19">
+                <circle cx="10" cy="10" r="8" fill="none" stroke="var(--border)" stroke-width="2.2"/>
+                <circle id="ctxArc" cx="10" cy="10" r="8" fill="none" stroke="var(--accent)" stroke-width="2.2"
+                        stroke-linecap="round" stroke-dasharray="50.27" stroke-dashoffset="50.27"
+                        transform="rotate(-90 10 10)"/>
+              </svg>
+              <span class="ctx-pct" id="ctxPct"></span>
+            </div>
+            <div class="hint" id="modeHint"></div>
+          </div>
+          <div class="right-tools">
+            <span class="kbd-hint">Enter 发送</span>
+            <button id="send" class="send-btn">发送</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <div class="resizer v hidden" id="fpResize"></div>
+
+  <aside class="filepanel hidden" id="filePanel">
+    <header class="fp-head">
+      <div class="fp-title" id="fpTitle">文件</div>
+      <div class="fp-actions">
+        <span class="fp-meta" id="fpMeta"></span>
+        <button id="fpClose" class="icon-btn ghost" title="关闭">✕</button>
+      </div>
+    </header>
+    <div class="fp-body" id="fpBody"></div>
+  </aside>
+</div>
+
+<!-- ===== 设置 ===== -->
+<div class="overlay" id="settingsOverlay" hidden>
+  <div class="settings">
+    <nav class="settings-nav">
+      <div class="settings-head">设置</div>
+      <button class="snav active" data-tab="appearance">外观</button>
+      <button class="snav" data-tab="chat">聊天</button>
+      <button class="snav" data-tab="pet">桌宠</button>
+      <button class="snav" data-tab="model">模型</button>
+      <button class="snav" data-tab="resources">资源</button>
+      <button class="snav" data-tab="about">关于</button>
+      <div class="settings-nav-foot">
+        <button class="snav close" id="settingsClose">关闭</button>
+      </div>
+    </nav>
+
+    <div class="settings-body" id="settingsBody">
+      <!-- 外观 -->
+      <section class="stab" data-tab="appearance">
+        <h2>外观</h2>
+        <div class="field">
+          <label>主题</label>
+          <div class="seg" id="themeSeg">
+            <button data-v="dark">深色</button>
+            <button data-v="light">浅色</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>字号 <output id="fontSizeOut">14</output>px</label>
+          <input type="range" id="fontSize" min="12" max="18" step="1">
+        </div>
+        <div class="field">
+          <label>我的气泡颜色</label>
+          <div class="bubble-row">
+            <button class="bubble-swatch active" data-v="gray" title="灰"><i></i></button>
+            <button class="bubble-swatch" data-v="blue" title="蓝"><i></i></button>
+            <button class="bubble-swatch" data-v="teal" title="青"><i></i></button>
+            <button class="bubble-swatch" data-v="violet" title="紫"><i></i></button>
+            <button class="bubble-swatch" data-v="green" title="绿"><i></i></button>
+            <button class="bubble-swatch" data-v="amber" title="琥珀"><i></i></button>
+          </div>
+        </div>
+        <div class="field">
+          <label>消息密度</label>
+          <div class="seg" id="densitySeg">
+            <button data-v="compact">紧凑</button>
+            <button data-v="normal">标准</button>
+            <button data-v="relaxed">宽松</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>聊天背景图</label>
+          <div class="row">
+            <button class="btn" id="pickBg">选择图片</button>
+            <button class="btn ghost" id="clearBg">清除</button>
+            <span class="muted" id="bgName">未设置</span>
+          </div>
+          <div class="row">
+            <label class="sub">透明度 <output id="bgOpacityOut">12</output>%</label>
+            <input type="range" id="bgOpacity" min="0" max="60" step="1">
+          </div>
+          <div class="bg-preview" id="bgPreview"></div>
+        </div>
+      </section>
+
+      <!-- 聊天 -->
+      <section class="stab" data-tab="chat" hidden>
+        <h2>聊天</h2>
+        <div class="field">
+          <label>我的头像</label>
+          <div class="row avatar-row">
+            <div class="avatar-preview" id="avatarUserPreview"></div>
+            <button class="btn" data-avatar="avatarUser">选择图片</button>
+            <button class="btn ghost" data-clear-avatar="avatarUser">清除</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>pi 头像</label>
+          <div class="row avatar-row">
+            <div class="avatar-preview" id="avatarAssistantPreview"></div>
+            <button class="btn" data-avatar="avatarAssistant">选择图片</button>
+            <button class="btn ghost" data-clear-avatar="avatarAssistant">清除</button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="check"><input type="checkbox" id="showThinking"> 显示思考过程</label>
+          <label class="check"><input type="checkbox" id="showTools"> 显示工具调用卡片</label>
+        </div>
+      </section>
+
+      <!-- 桌宠 -->
+      <section class="stab" data-tab="pet" hidden>
+        <h2>桌宠</h2>
+        <div class="field">
+          <label>状态</label>
+          <div class="row">
+            <span class="dot" id="petDot2"></span>
+            <span id="petStateText2" class="muted">—</span>
+            <button class="btn" id="petToggle2">开 / 关</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>皮肤</label>
+          <div class="row">
+            <select class="mini-select wide" id="skinSelect"></select>
+            <button class="btn" id="skinApply">应用并重启</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>启动时自动拉起桌宠</label>
+          <label class="check"><input type="checkbox" id="petAutoStart"> 应用启动时检查并启动桌宠</label>
+        </div>
+        <p class="note">桌宠本体在 D:\pi-pet，由 PowerShell 进程独立运行；这里只做开关和换肤。</p>
+      </section>
+
+      <!-- 模型 -->
+      <section class="stab" data-tab="model" hidden>
+        <h2>模型</h2>
+        <div class="field">
+          <label>当前模型</label>
+          <select class="mini-select wide" id="modelSelect2"></select>
+        </div>
+        <div class="field">
+          <label>思考等级</label>
+          <select class="mini-select wide" id="thinkingSelect2">
+            <option value="off">off</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="max">max</option>
+          </select>
+        </div>
+        <p class="note">模型来自 pi 的 ~/.pi/agent/models.json 与供应商配置。</p>
+      </section>
+
+      <!-- 资源 -->
+      <section class="stab" data-tab="resources" hidden>
+        <h2>资源</h2>
+        <div class="field">
+          <label>扩展 <span class="count" id="extCount"></span></label>
+          <div class="res-list" id="extList"></div>
+        </div>
+        <div class="field">
+          <label>技能 <span class="count" id="skillCount"></span></label>
+          <div class="res-list" id="skillList"></div>
+        </div>
+        <div class="field">
+          <label>命令</label>
+          <div class="res-list" id="cmdList"></div>
+        </div>
+      </section>
+
+      <!-- 关于 -->
+      <section class="stab" data-tab="about" hidden>
+        <h2>关于</h2>
+        <div class="field">
+          <label>pi 版本</label>
+          <div class="row">
+            <span class="mono" id="piVersion">—</span>
+            <span class="muted" id="piLatest"></span>
+            <button class="btn" id="checkUpdate">检查更新</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>配置目录</label>
+          <div class="mono muted" id="cfgPath">—</div>
+        </div>
+        <div class="field">
+          <label>工作目录</label>
+          <div class="mono muted" id="cwdPath2">—</div>
+        </div>
+        <p class="note">pi-desktop v0.3 · WSL 后端 + Windows 原生窗口</p>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script>
+window.addEventListener("error", (e) => { window.__bootError = (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || ""); });
+window.addEventListener("unhandledrejection", (e) => { window.__bootError = "reject: " + (e.reason && e.reason.message || e.reason); });
+</script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
