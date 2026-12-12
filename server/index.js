@@ -235,6 +235,20 @@ app.get("/api/pet/state", async (_req, res) => {
   res.json({ state: pet.petState(), running: await pet.isPetRunning() });
 });
 
+app.get("/api/pet/skin/:id", (req, res) => {
+  try { res.json(pet.skinFrames(String(req.params.id))); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+app.get("/api/asset/pet/:skin/:state/:file", (req, res) => {
+  try {
+    const p = pet.petFramePath(String(req.params.skin), String(req.params.state), String(req.params.file));
+    res.type("image/png");
+    res.set("Cache-Control", "public, max-age=86400");
+    res.send(readFileSync(p));
+  } catch (e) { res.status(404).json({ error: e.message }); }
+});
+
 app.get("/api/pet", async (_req, res) => {
   // 这个接口给「打开应用时判断要不要拉起桌宠」用，必须拿真实状态，不能吃缓存
   res.json({ state: pet.petState(), running: await pet.isPetRunning({ force: true }), ...pet.skins() });
@@ -249,6 +263,11 @@ app.post("/api/pet/stop", async (_req, res) => {
 app.post("/api/pet/restart", async (_req, res) => {
   try { res.json(await pet.restartPet()); } catch (e) { res.status(500).json({ error: e.message }); }
 });
+app.post("/api/pet/skin-active", async (req, res) => {
+  try { res.json(await pet.setSkin(String(req.body?.skin || ""))); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+
 app.post("/api/pet/skin", async (req, res) => {
   try { res.json(await pet.setSkin(String(req.body.skin))); } catch (e) { res.status(500).json({ error: e.message }); }
 });

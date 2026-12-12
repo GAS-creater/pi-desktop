@@ -141,3 +141,39 @@ export async function restartPet() {
   return startPet();
 }
 
+
+
+// ---------- 给 WebView 渲染桌宠用的帧接口 ----------
+const PET_STATES = ["idle", "running-right", "running-left", "waving", "jumping", "failed", "waiting", "running", "review"];
+
+export function skinFrames(skinId) {
+  const dir = join(skinsDir, skinId, "frames");
+  if (!existsSync(dir)) throw new Error(`皮肤没有 frames 目录: ${skinId}`);
+
+  const states = {};
+  for (const st of PET_STATES) {
+    const stDir = join(dir, st);
+    if (!existsSync(stDir)) continue;
+    const files = readdirSync(stDir).filter((f) => /^frame_\d+\.png$/i.test(f)).sort();
+    if (files.length) {
+      states[st] = files.map((f) => `/api/asset/pet/${encodeURIComponent(skinId)}/${encodeURIComponent(st)}/${encodeURIComponent(f)}`);
+    }
+  }
+
+  let display = skinId;
+  try {
+    const info = JSON.parse(readFileSync(join(skinsDir, skinId, "info.json"), "utf8"));
+    display = info.displayName || info.name || skinId;
+  } catch {}
+
+  return { id: skinId, name: display, states };
+}
+
+export function petFramePath(skinId, state, file) {
+  if (!/^[\w.-]+$/.test(skinId) || !/^[\w.-]+$/.test(state) || !/^frame_\d+\.png$/i.test(file)) {
+    throw new Error("非法路径");
+  }
+  const p = join(skinsDir, skinId, "frames", state, file);
+  if (!existsSync(p)) throw new Error("帧不存在");
+  return p;
+}

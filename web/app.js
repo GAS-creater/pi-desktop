@@ -1246,21 +1246,7 @@ function bind() {
   setInterval(() => { if (document.visibilityState === "visible") refreshCtx(); }, 3000);
 
   // 打开应用自动显示桌宠（后端无控制台窗口）
-  window.__petAuto = "init";
-  if (S.settings?.pet?.autoStart !== false) {
-    window.__petAuto = "trying";
-    api("/api/pet")
-      .then((p) => {
-        window.__petAuto = "running=" + p.running;
-        if (!p.running) {
-          return api("/api/pet/start", { method: "POST", body: {} }).then((r) => {
-            window.__petAuto = "start:" + JSON.stringify(r);
-          });
-        }
-      })
-      .then(() => setTimeout(petRefresh, 1200))
-      .catch((e) => { window.__petAuto = "err:" + (e && e.message); });
-  } else {
-    window.__petAuto = "disabled";
-  }
+  // 桌宠现在是进程内的透明窗口，由 Python 壳直接管理，前端不再拉起外部进程
+  window.__petAuto = "embedded";
+  petRefresh();
 })();
