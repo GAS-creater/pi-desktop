@@ -2,7 +2,8 @@
 
 给 [pi](https://github.com/earendil-works/pi-coding-agent) 做的本地桌面工作台：**会话列表 + 聊天为主**，桌宠独立运行但由它开关和设置。
 
-> 状态：v0.2 —— 原生窗口壳跑通（WSL 后端 + Windows 窗口的双进程架构）
+> 仓库：<https://github.com/GAS-creater/pi-desktop>
+> 状态：v0.3 —— 原生窗口壳 + 桌宠联动 + 打包成单文件 exe
 > 预览图：`D:\pi-desktop\预览\`
 
 ---
@@ -87,6 +88,14 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 - [ ] 打包成单文件 exe（现在依赖 `D:\python`）
 
 ---
+
+## 下载
+
+Windows 免安装版见 [Releases](https://github.com/GAS-creater/pi-desktop/releases)：
+`pi-desktop-v0.3-win64.zip`（12MB，解压后双击 `pi-desktop.exe`，不需要 Python）。
+
+> 需要 WSL2 + Ubuntu 里装好 pi，以及 WebView2 Runtime（Win11 自带）。
+> 桌宠可选，没有 `D:\pi-pet` 就只是没有桌宠。
 
 ## 跑起来
 
