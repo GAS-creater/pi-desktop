@@ -10,9 +10,23 @@ const PET_FPS = { idle: 4, running: 12, "running-right": 12, "running-left": 12,
 
 const P = {
   img: null, bubble: null, stage: null,
-  skin: null, data: null, state: "idle", frame: 0, timer: null,
+  skin: null, data: null, state: "idle", msg: "", frame: 0, timer: null,
   holdTimer: null, cache: new Map(), skins: [],
+  reducedMotion: false,
 };
+
+// 缺帧降级链：皮肤帧不全时也能表达状态
+const FALLBACK = {
+  waiting: ["review", "idle"],
+  failed: ["review", "idle"],
+  waving: ["jumping", "idle"],
+  jumping: ["waving", "idle"],
+  review: ["idle"],
+  running: ["review", "idle"],
+  "running-left": ["running", "review", "idle"],
+  "running-right": ["running", "review", "idle"],
+};
+try { P.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches; } catch {}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -21,10 +35,19 @@ async function api(path, opts = {}) {
 
 function say(text, ms = 2200) {
   const b = P.bubble;
+  if (!b || !text) return;
+  if (b.textContent === text && b.classList.contains("show")) {
+    if (ms > 0) {
+      clearTimeout(b._t);
+      b._t = setTimeout(() => b.classList.remove("show"), ms);
+    }
+    return;
+  }
   b.textContent = text;
   b.classList.add("show");
   clearTimeout(b._t);
-  b._t = setTimeout(() => b.classList.remove("show"), ms);
+  if (ms > 0) b._t = setTimeout(() => b.classList.remove("show"), ms);
+  else b._t = null; // 持久气泡：保持到状态/文案变化
 }
 
 async function loadSkin(skinId) {
@@ -46,10 +69,21 @@ async function loadSkin(skinId) {
   await api("/api/pet/skin-active", { method: "POST", body: JSON.stringify({ skin: skinId }) });
 }
 
+function framesFor(state) {
+  const data = P.data;
+  if (!data) return [];
+  const list = data.states || {};
+  if (Array.isArray(list[state]) && list[state].length) return list[state];
+  for (const alt of FALLBACK[state] || []) {
+    if (Array.isArray(list[alt]) && list[alt].length) return list[alt];
+  }
+  return list.idle || [];
+}
+
 function play(state) {
   const data = P.data;
   if (!data) return;
-  const frames = data.states[state] || data.states.idle || [];
+  const frames = framesFor(state);
   if (!frames.length) return;
 
   P.state = state;
@@ -57,6 +91,10 @@ function play(state) {
   clearInterval(P.timer);
   P.img.src = frames[0];
 
+  if (P.reducedMotion || frames.length < 2) {
+    P.timer = null;
+    return;
+  }
   const fps = PET_FPS[state] || 8;
   P.timer = setInterval(() => {
     P.frame = (P.frame + 1) % frames.length;
@@ -64,14 +102,21 @@ function play(state) {
   }, 1000 / fps);
 }
 
-function setState(state, holdMs = 0) {
+function setState(state, holdMs = 0, msg = "") {
   if (!P.data) return;
-  if (P.state !== state) {
-    play(state);
-    if (PET_TEXT[state]) say(PET_TEXT[state]);
+  const wanted = framesFor(state).length ? state : (FALLBACK[state] || ["idle"]).find((s) => framesFor(s).length) || "idle";
+  const text = msg || PET_TEXT[state] || PET_TEXT[wanted] || "";
+  const persistent = state === "waiting" || state === "failed";
+  if (P.state !== wanted) {
+    play(wanted);
+    P.msg = text;
+    if (text) say(text, persistent ? 0 : 2400);
+  } else if (text && text !== P.msg) {
+    P.msg = text;
+    say(text, persistent ? 0 : 2200);
   }
   clearTimeout(P.holdTimer);
-  if (holdMs) P.holdTimer = setTimeout(() => setState("idle"), holdMs);
+  if (holdMs > 0) P.holdTimer = setTimeout(() => setState("idle"), holdMs);
 }
 
 async function refreshSkins() {
@@ -95,7 +140,14 @@ async function refreshSkins() {
 async function pollState() {
   try {
     const d = await api("/api/pet/state");
-    if (d && d.state && d.state.state) setState(d.state.state);
+    if (d && d.state && d.state.state) {
+      const st = d.state;
+      // 只有状态/文案真的变化才触发 setState，心跳不重播动画/气泡
+      if (st.state === P.state && (st.msg || "") === (P.msg || "")) return;
+      setState(st.state, 0, st.msg || "");
+      // 失败/等待由后端持续续期；其余状态带 hold 自动回待机
+      if (st.state === "waving") clearTimeout(P.holdTimer), (P.holdTimer = setTimeout(() => setState("idle"), 2600));
+    }
   } catch {}
 }
 
@@ -122,7 +174,8 @@ async function boot() {
       return;
     }
     lastClick = now;
-    say(PET_TEXT[P.state] || "嗯？");
+    const text = P.msg || PET_TEXT[P.state] || "嗯？";
+    say(text, P.state === "waiting" || P.state === "failed" ? 0 : 2200);
   });
 
   // 右键菜单
@@ -136,7 +189,7 @@ async function boot() {
     if (menu.classList.contains("show") && !menu.contains(e.target)) menu.classList.remove("show");
   });
 
-  $("menuOpen").onclick = () => { window.open("http://127.0.0.1:8899/", "_blank"); $("menu").classList.remove("show"); };
+  $("menuOpen").onclick = () => { window.open(new URL("/", window.location.href).href, "_blank"); $("menu").classList.remove("show"); };
   $("menuHide").onclick = async () => {
     await api("/api/pet/hide", { method: "POST", body: "{}" });
     $("menu").classList.remove("show");

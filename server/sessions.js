@@ -7,6 +7,7 @@
  */
 import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { getTitle } from "./titles.js";
+import { getMeta } from "./sessionmeta.js";
 import { join, basename, dirname } from "node:path";
 import { homedir } from "node:os";
 
@@ -71,9 +72,14 @@ function parseSession(path) {
   } catch {}
 
   const custom = getTitle(meta.id);
+  const smeta = getMeta(meta.id);
   const clean = title.replace(/\s+/g, " ").trim();
   return {
     customTitle: custom || "",
+    pinned: !!smeta.pinned,
+    archived: !!smeta.archived,
+    pinnedAt: smeta.pinnedAt || null,
+    archivedAt: smeta.archivedAt || null,
     path,
     id: meta.id,
     cwd: meta.cwd || "",
@@ -108,7 +114,8 @@ export function listSessions({ force = false } = {}) {
       if (s) out.push(s);
     }
   }
-  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  // 置顶优先，其余按最近更新
+  out.sort((a, b) => (b.pinned - a.pinned) || (b.updatedAt - a.updatedAt));
   cache = { at: now, data: out };
   return out;
 }
@@ -121,10 +128,15 @@ export function groupSessions(sessions) {
     if (!groups.has(key)) groups.set(key, { cwd: key, project: s.project, sessions: [] });
     groups.get(key).sessions.push(s);
   }
+  for (const g of groups.values()) {
+    g.sessions.sort((a, b) => (b.pinned - a.pinned) || (b.updatedAt - a.updatedAt));
+  }
   return [...groups.values()].sort((a, b) => {
+    const ap = a.sessions.some((s) => s.pinned) ? 1 : 0;
+    const bp = b.sessions.some((s) => s.pinned) ? 1 : 0;
     const am = Math.max(...a.sessions.map((s) => s.updatedAt));
     const bm = Math.max(...b.sessions.map((s) => s.updatedAt));
-    return bm - am;
+    return (bp - ap) || (bm - am);
   });
 }
 

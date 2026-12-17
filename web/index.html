@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pi desktop</title>
+<link rel="icon" href="icon.png">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -12,17 +13,18 @@
   <aside class="sidebar" id="sidebar">
     <div class="side-head">
       <div class="brand">
-        <span class="brand-mark"></span>
+        <span class="brand-mark"><img src="icon-64.png" alt=""></span>
         <span>pi desktop</span>
       </div>
       <div class="head-actions">
-        <button id="newChat" class="icon-btn" title="新对话">＋</button>
-        <button id="manageBtn" class="icon-btn" title="管理对话">⋯</button>
+        <button id="newChat" class="icon-btn" title="新对话" aria-label="新对话"><span class="ico ico-plus" aria-hidden="true"></span></button>
+        <button id="manageBtn" class="icon-btn" title="管理对话" aria-label="管理对话"><span class="ico ico-more" aria-hidden="true"></span></button>
       </div>
     </div>
 
     <div class="search-row">
       <input id="search" type="search" placeholder="搜索会话" autocomplete="off">
+      <button id="archivedToggle" class="arch-btn" title="显示/隐藏已归档会话">归档</button>
     </div>
 
     <nav id="sessions" class="sessions" aria-label="会话列表"></nav>
@@ -36,8 +38,8 @@
           <span class="knob"></span>
         </span>
       </button>
-      <button id="openSettings" class="foot-row plain" title="设置">
-        <span class="foot-ico">⚙</span>
+      <button id="openSettings" class="foot-row plain" title="设置" aria-label="设置">
+        <span class="foot-ico"><span class="ico ico-settings" aria-hidden="true"></span></span>
         <span class="foot-name">设置</span>
       </button>
     </div>
@@ -47,47 +49,88 @@
 
   <main class="chat">
     <header class="topbar">
-      <button id="toggleSidebar" class="icon-btn ghost" title="收起侧栏">☰</button>
-      <div class="path" id="cwdPath">—</div>
+      <button id="toggleSidebar" class="icon-btn ghost" title="收起侧栏" aria-label="收起侧栏"><span class="ico ico-menu" aria-hidden="true"></span></button>
+      <div class="ws-wrap">
+        <button id="wsBtn" class="ws-btn" title="切换工作区 / 项目">
+          <span class="path" id="cwdPath">—</span>
+          <span class="ws-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="ws-menu" id="wsMenu" hidden></div>
+      </div>
       <div class="controls">
-        <span class="conn" id="conn"><i></i>连接中</span>
-        <select id="modelSelect" class="mini-select" title="模型"></select>
-        <select id="thinkingSelect" class="mini-select" title="思考等级">
-          <option value="off">思考 off</option>
-          <option value="low">思考 low</option>
-          <option value="medium">思考 medium</option>
-          <option value="high">思考 high</option>
-          <option value="max">思考 max</option>
-        </select>
-        <span class="token-hint" id="tokenHint"></span>
-        <button id="themeBtn" class="icon-btn ghost" title="切换深浅色">◐</button>
+        <button id="approvalBtn" class="top-pill warn" title="审批中心：待确认的扩展请求" hidden><span class="ico sm ico-alert" aria-hidden="true"></span><span>待确认</span> <b id="approvalBadge">0</b></button>
+        <span class="conn" id="conn" role="status" aria-live="polite"><i></i><span class="sr-only">连接状态</span></span>
+        <div class="top-menu-wrap">
+          <button id="moreBtn" class="icon-btn ghost" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false"><span class="ico ico-more" aria-hidden="true"></span></button>
+          <div class="top-menu" id="topMenu" hidden role="menu">
+            <button id="changesBtn" class="top-menu-item" role="menuitem"><span class="ico sm ico-files" aria-hidden="true"></span><span>本轮改动</span><span class="pill-count" id="changesBadge" hidden></span></button>
+            <button id="workspaceMenuBtn" class="top-menu-item" role="menuitem"><span class="ico sm ico-panel" aria-hidden="true"></span><span>工作区面板</span></button>
+            <button id="themeBtn" class="top-menu-item" role="menuitem"><span class="ico sm ico-sun" aria-hidden="true"></span><span>切换深浅色</span></button>
+            <div class="top-menu-sep"></div>
+            <a href="/workbench.html" class="top-menu-item" role="menuitem" target="_blank" rel="noopener"><span class="ico sm ico-activity" aria-hidden="true"></span><span>状态调试页</span></a>
+          </div>
+        </div>
       </div>
     </header>
 
     <div class="chat-body">
       <div class="messages-bg" id="messagesBg"></div>
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
       <section class="messages" id="messages">
         <div class="empty" id="empty">
-          <div class="empty-mark"></div>
+          <div class="empty-mark" id="emptyMark"><img src="icon.png" alt=""></div>
           <h1>开始一段对话</h1>
           <p>这个窗口直接驱动本机的 pi 会话，工具调用与桌宠状态同步。</p>
         </div>
       </section>
+      <button id="toBottom" class="to-bottom" title="回到最新消息" aria-label="回到最新消息">
+        <svg viewBox="0 0 10 10" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M5.067 8.122c.352-.03.616-.373 1.145-1.06l.705-.915c.445-.578.668-.868.624-1.127a.6.6 0 0 0-.112-.258c-.077-.103-.204-.165-.399-.21-.407-.094-.611-.141-.716-.257a1 1 0 0 1-.042-.052c-.089-.128-.089-.306-.089-.66v-.498c0-.535 0-.803-.15-.982a1 1 0 0 0-.078-.078c-.179-.15-.447-.15-.982-.15-.526 0-.79 0-.965.148a1 1 0 0 0-.078.077c-.147.176-.147.44-.147.966v.518c0 .35 0 .525-.087.653a1 1 0 0 1-.04.052c-.103.115-.308.165-.718.267-.17.042-.284.099-.356.19a.6.6 0 0 0-.124.29c-.034.25.179.528.606 1.083l.726.943c.528.687.793 1.03 1.145 1.06a1 1 0 0 0 .132 0"/></svg>
+      </button>
+    </div>
+
+    <div class="run-strip" id="runStrip" hidden>
+      <span class="run-dot" id="runDot"></span>
+      <span class="run-status" id="runStatus">—</span>
+      <span class="run-meta" id="runMeta"></span>
+      <span class="run-elapsed" id="runElapsed"></span>
+      <button class="run-toggle" id="runToggleBtn" title="展开/收起本次执行时间线">本次执行 ▾</button>
+    </div>
+    <div class="run-timeline" id="runTimeline" hidden></div>
+    <div class="approval-bar" id="approvalBar" role="status" aria-live="polite" hidden>
+      <span class="ico ico-alert" aria-hidden="true"></span>
+      <div class="approval-bar-text">
+        <b id="approvalBarTitle">有任务需要你确认</b>
+        <span id="approvalBarSub"></span>
+      </div>
+      <button class="btn warn" id="approvalBarBtn">去处理</button>
     </div>
 
     <footer class="composer">
       <div class="composer-box">
+        <div class="ctx-pop" id="ctxPop" hidden>
+          <div class="ctx-pop-head">
+            <span>上下文预算</span>
+            <button id="ctxPopClose" class="icon-btn ghost" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+          </div>
+          <div class="ctx-pop-body" id="ctxPopBody"></div>
+          <input id="ctxInstructions" class="text-input" type="text" maxlength="200" placeholder="可选：压缩时希望保留的重点" autocomplete="off">
+          <div class="ctx-pop-foot">
+            <span class="muted" id="ctxCompactHint">手动压缩会调用模型生成摘要</span>
+            <button class="btn" id="ctxCompactBtn">压缩上下文</button>
+          </div>
+        </div>
+        <div class="mention-pop" id="mentionPop" hidden></div>
         <div class="attachments" id="attachments"></div>
-        <textarea id="input" rows="1" placeholder="给 pi 发消息…（Enter 发送，Shift+Enter 换行，可拖入文件）"></textarea>
+        <textarea id="input" rows="1" aria-label="给 pi 发消息" title="Enter 发送，Shift+Enter 换行，可直接拖入文件" placeholder="给 pi 发消息…（Enter 发送，Shift+Enter 换行）"></textarea>
         <div class="composer-bar">
           <div class="left-tools">
             <button id="attachBtn" class="tool-btn" title="导入文件">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 5l0 14"/><path d="M18 11l-6 -6"/><path d="M6 11l6 -6"/>
+              <svg viewBox="0 0 10 10" width="16" height="16" aria-hidden="true">
+                <path fill="currentColor" d="M5.067 1.879c.352.029.617.372 1.145 1.058l.704.916c.446.578.668.868.624 1.126a.6.6 0 0 1-.11.26c-.077.103-.204.164-.4.21-.408.094-.612.141-.717.256a1 1 0 0 0-.041.053c-.089.128-.089.306-.089.66v.497c0 .535 0 .803-.15.981a1 1 0 0 1-.078.079c-.178.15-.446.15-.981.15-.527 0-.791 0-.967-.148a1 1 0 0 1-.076-.077c-.148-.175-.148-.44-.148-.966v-.517c0-.35 0-.525-.087-.652a1 1 0 0 0-.04-.052c-.103-.115-.308-.166-.718-.269-.17-.042-.283-.1-.356-.19a.6.6 0 0 1-.125-.291c-.034-.249.18-.527.607-1.082l.726-.944c.529-.686.793-1.029 1.145-1.058a1 1 0 0 1 .132 0"/>
               </svg>
             </button>
             <input type="file" id="filePicker" multiple hidden>
-            <div class="ctx-ring" id="ctxRing" title="上下文占用">
+            <div class="ctx-ring" id="ctxRing" role="button" tabindex="0" aria-label="上下文占用与压缩" title="上下文占用（点击查看预算 / 手动压缩）">
               <svg viewBox="0 0 20 20" width="19" height="19">
                 <circle cx="10" cy="10" r="8" fill="none" stroke="var(--border)" stroke-width="2.2"/>
                 <circle id="ctxArc" cx="10" cy="10" r="8" fill="none" stroke="var(--accent)" stroke-width="2.2"
@@ -95,6 +138,34 @@
                         transform="rotate(-90 10 10)"/>
               </svg>
               <span class="ctx-pct" id="ctxPct"></span>
+            </div>
+            <div class="model-picker" id="modelPicker">
+              <button class="model-picker-btn" id="modelPickerBtn" type="button" aria-haspopup="true" aria-expanded="false" title="切换模型 / 思考强度">
+                <span class="mp-text" id="modelPickerLabel">模型 · 思考</span>
+                <span class="ico sm ico-chevron" aria-hidden="true"></span>
+              </button>
+              <div class="model-picker-pop" id="modelPickerPop" hidden>
+                <div class="mp-section">
+                  <div class="mp-title">模型</div>
+                  <div class="mp-list" id="mpModelList" role="listbox" aria-label="模型"></div>
+                </div>
+                <div class="mp-sep"></div>
+                <div class="mp-think" id="mpThink" data-level="2">
+                  <div class="mp-think-head">
+                    <span class="mp-title">思考强度</span>
+                    <span class="mp-think-val" id="mpThinkVal">medium</span>
+                  </div>
+                  <div class="mp-slider">
+                    <div class="mp-track" aria-hidden="true">
+                      <div class="mp-fill" id="mpThinkFill"></div>
+                    </div>
+                    <div class="mp-ticks" id="mpThinkTicks" aria-hidden="true">
+                      <span class="mp-tick"></span><span class="mp-tick"></span><span class="mp-tick"></span><span class="mp-tick"></span><span class="mp-tick"></span>
+                    </div>
+                    <input type="range" id="mpThinkRange" class="mp-range" min="0" max="4" step="1" value="2" aria-label="思考强度">
+                  </div>
+                </div>
+              </div>
             </div>
             <div class="hint" id="modeHint"></div>
           </div>
@@ -111,46 +182,111 @@
 
   <aside class="filepanel hidden" id="filePanel">
     <header class="fp-head">
-      <div class="fp-title" id="fpTitle">文件</div>
-      <div class="fp-actions">
+      <div class="fp-head-row">
+        <div class="fp-tabs" role="tablist">
+          <button class="fp-tab active" id="fpTabFile" data-fptab="file" role="tab" aria-selected="true">文件</button>
+          <button class="fp-tab" id="fpTabChanges" data-fptab="changes" role="tab" aria-selected="false">本轮改动<span class="tab-count" id="fpChgCount" hidden></span></button>
+          <button class="fp-tab" id="fpTabWorkspace" data-fptab="workspace" role="tab" aria-selected="false">项目</button>
+        </div>
+        <button id="fpClose" class="icon-btn ghost" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+      </div>
+      <div class="fp-subrow">
+        <span class="fp-title" id="fpTitle">文件</span>
         <span class="fp-meta" id="fpMeta"></span>
-        <button id="fpClose" class="icon-btn ghost" title="关闭">✕</button>
       </div>
     </header>
     <div class="fp-body" id="fpBody"></div>
+    <div class="fp-body hidden" id="fpChangesBody"></div>
+    <div class="fp-body hidden" id="fpWorkspaceBody">
+      <div class="ws-searchbar">
+        <input id="wsSearch" type="search" placeholder="在工作区全文搜索（rg）" autocomplete="off">
+        <button id="wsSearchBtn" class="btn ghost">搜索</button>
+      </div>
+      <div class="ws-search-opts">
+        <label class="check"><input type="checkbox" id="wsRegex"> 正则</label>
+        <label class="check"><input type="checkbox" id="wsCase"> 区分大小写</label>
+        <button class="btn ghost" id="wsTreeRefresh" title="刷新文件树">刷新</button>
+      </div>
+      <div class="ws-results" id="wsResults" hidden></div>
+      <div class="ws-tree" id="wsTree"></div>
+    </div>
   </aside>
+</div>
+
+<!-- ===== 审批中心 ===== -->
+<div class="overlay" id="approvalOverlay" hidden>
+  <div class="modal approval-modal" role="dialog" aria-modal="true" aria-labelledby="approvalTitle">
+    <header class="modal-head">
+      <h3 id="approvalTitle">审批中心</h3>
+      <button class="icon-btn ghost" id="approvalClose" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+    </header>
+    <div class="modal-body" id="approvalBody"></div>
+    <footer class="modal-foot">
+      <span class="muted" id="approvalHint"></span>
+      <button class="btn ghost" id="approvalRefresh">刷新</button>
+      <button class="btn" id="approvalClose2">关闭</button>
+    </footer>
+  </div>
 </div>
 
 <!-- ===== 设置 ===== -->
 <div class="overlay" id="settingsOverlay" hidden>
-  <div class="settings">
+  <div class="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <nav class="settings-nav">
-      <div class="settings-head">设置</div>
+      <div class="settings-head" id="settingsTitle">设置</div>
       <button class="snav active" data-tab="appearance">外观</button>
       <button class="snav" data-tab="chat">聊天</button>
       <button class="snav" data-tab="pet">桌宠</button>
       <button class="snav" data-tab="model">模型</button>
       <button class="snav" data-tab="resources">资源</button>
       <button class="snav" data-tab="about">关于</button>
-      <div class="settings-nav-foot">
-        <button class="snav close" id="settingsClose">关闭</button>
-      </div>
     </nav>
 
+    <div class="settings-main">
     <div class="settings-body" id="settingsBody">
       <!-- 外观 -->
       <section class="stab" data-tab="appearance">
         <h2>外观</h2>
         <div class="field">
           <label>主题</label>
-          <div class="seg" id="themeSeg">
-            <button data-v="dark">深色</button>
-            <button data-v="light">浅色</button>
+          <div class="theme-row">
+            <div class="seg" id="themeSeg">
+              <button data-v="dark">深色</button>
+              <button data-v="light">浅色</button>
+            </div>
+            <button class="btn theme-new" id="themeNew" title="用自己选的头像和背景做一套主题">＋ 自定义主题</button>
           </div>
         </div>
         <div class="field">
-          <label>字号 <output id="fontSizeOut">14</output>px</label>
-          <input type="range" id="fontSize" min="12" max="18" step="1">
+          <label>个性化主题 <span class="count" id="themeCount"></span></label>
+          <div class="theme-pick-row">
+            <div class="theme-select" id="themeSelect">
+              <button class="ts-trigger" id="tsTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                <span class="ts-name" id="tsName">默认配色</span>
+                <span class="ts-right" id="tsRight"></span>
+                <span class="ts-caret" aria-hidden="true"></span>
+              </button>
+              <div class="ts-menu" id="tsMenu" role="listbox" hidden></div>
+            </div>
+            <button class="btn ghost" id="themeRename" title="重命名当前主题">重命名</button>
+            <button class="btn ghost" id="themeDelete" title="删除当前主题">删除</button>
+          </div>
+          <div class="row">
+            <button class="btn ghost" id="themeOpenDir">打开素材文件夹</button>
+            <span class="muted" id="themeDirHint">导入的图都会存一份副本</span>
+          </div>
+          <p class="note">一套主题 = pi 头像 + 我的头像 + 背景图，配色由背景主色自动推导（深浅色各一套）。素材副本按 <span class="mono">pi-avatar-xx / me-avatar-xx / bg-xx</span> 存在 <span class="mono">~/.config/pi-desktop/themes/</span>。</p>
+        </div>
+        <div class="field">
+          <label>字号 <output id="fontSizeOut">16</output>px</label>
+          <input type="range" id="fontSize" min="12" max="22" step="1">
+        </div>
+        <div class="field">
+          <label>聊天字体</label>
+          <div class="seg" id="fontSeg">
+            <button data-v="sans">默认</button>
+            <button data-v="mono">Consolas 等宽</button>
+          </div>
         </div>
         <div class="field">
           <label>我的气泡颜色</label>
@@ -171,44 +307,16 @@
             <button data-v="relaxed">宽松</button>
           </div>
         </div>
-        <div class="field">
-          <label>聊天背景图</label>
-          <div class="row">
-            <button class="btn" id="pickBg">选择图片</button>
-            <button class="btn ghost" id="clearBg">清除</button>
-            <span class="muted" id="bgName">未设置</span>
-          </div>
-          <div class="row">
-            <label class="sub">透明度 <output id="bgOpacityOut">12</output>%</label>
-            <input type="range" id="bgOpacity" min="0" max="60" step="1">
-          </div>
-          <div class="bg-preview" id="bgPreview"></div>
-        </div>
       </section>
 
       <!-- 聊天 -->
       <section class="stab" data-tab="chat" hidden>
         <h2>聊天</h2>
         <div class="field">
-          <label>我的头像</label>
-          <div class="row avatar-row">
-            <div class="avatar-preview" id="avatarUserPreview"></div>
-            <button class="btn" data-avatar="avatarUser">选择图片</button>
-            <button class="btn ghost" data-clear-avatar="avatarUser">清除</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>pi 头像</label>
-          <div class="row avatar-row">
-            <div class="avatar-preview" id="avatarAssistantPreview"></div>
-            <button class="btn" data-avatar="avatarAssistant">选择图片</button>
-            <button class="btn ghost" data-clear-avatar="avatarAssistant">清除</button>
-          </div>
-        </div>
-        <div class="field">
           <label class="check"><input type="checkbox" id="showThinking"> 显示思考过程</label>
           <label class="check"><input type="checkbox" id="showTools"> 显示工具调用卡片</label>
         </div>
+        <p class="note">头像和背景图已经不在这里单独设了 —— 在「外观 - 个性化主题」里整套定义（一套主题自带 pi 头像 + 我的头像 + 背景图 + 配色），风格才统一。</p>
       </section>
 
       <!-- 桌宠 -->
@@ -223,11 +331,29 @@
           </div>
         </div>
         <div class="field">
-          <label>皮肤</label>
-          <div class="row">
-            <select class="mini-select wide" id="skinSelect"></select>
-            <button class="btn" id="skinApply">应用并重启</button>
+          <label>皮肤 <span class="count" id="skinCount"></span></label>
+          <div class="skin-pick-row">
+            <div class="skin-select" id="skinSelectBox">
+              <button class="ts-trigger" id="skTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                <span class="ts-name" id="skName">—</span>
+                <span class="ts-right" id="skRight"></span>
+                <span class="ts-caret" aria-hidden="true"></span>
+              </button>
+              <div class="ts-menu" id="skMenu" role="listbox" hidden></div>
+            </div>
+            <button class="btn" id="skinApply">应用</button>
           </div>
+          <p class="note">左边皮肤名，右边是待机第一帧的头部截图；选中后点「应用」热切换（无需重启桌宠，约 0.5 秒生效）。菜单里双击皮肤名可直接重命名。</p>
+        </div>
+        <div class="field">
+          <label>皮肤管理</label>
+          <div class="row">
+            <button class="btn ghost" id="skinOpenDir">打开皮肤文件夹</button>
+            <button class="btn ghost" id="skinImport">导入皮肤 (.zip)</button>
+            <button class="btn ghost" id="skinDelete">删除当前皮肤</button>
+            <button class="btn ghost" id="skinRefresh">刷新列表</button>
+          </div>
+          <p class="note">皮肤放在 <span class="mono">D:\pi-project\pi-desktop\pet\skins\&lt;名字&gt;\frames\&lt;状态&gt;\frame_01.png</span>。导入 zip 支持两种格式：<span class="mono">frames/</span> 目录结构，或 Codex Pet 图集包（<span class="mono">pet.json</span> + <span class="mono">spritesheet.webp/png</span>，自动切成帧和 16 向注视帧）。删除是直接删目录，不可撤销。</p>
         </div>
         <div class="field">
           <label>启动时自动拉起桌宠</label>
@@ -253,6 +379,15 @@
             <option value="max">max</option>
           </select>
         </div>
+        <div class="field">
+          <label>导入模型</label>
+          <div class="row">
+            <button class="btn" id="modelImport">选择 models.json 文件</button>
+            <span class="muted" id="modelImportHint">支持整份 models.json 或 provider 片段</span>
+          </div>
+          <p class="note">导入会合并进 <span class="mono">~/.pi/agent/models.json</span>（自动备份 .bak）。导入后需要重启 pi 才能看到新模型。</p>
+        </div>
+
         <p class="note">模型来自 pi 的 ~/.pi/agent/models.json 与供应商配置。</p>
       </section>
 
@@ -292,17 +427,65 @@
           <label>工作目录</label>
           <div class="mono muted" id="cwdPath2">—</div>
         </div>
-        <p class="note">pi-desktop v0.3 · WSL 后端 + Windows 原生窗口</p>
+        <p class="note">pi-desktop v1.0.0 · WSL 后端 + Windows 原生窗口</p>
       </section>
+    </div>
+      <div class="settings-foot">
+        <button class="btn" id="settingsClose">关闭</button>
+      </div>
     </div>
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<!-- ===== 自定义主题 ===== -->
+<div class="overlay" id="themeModal" hidden>
+  <div class="modal theme-modal" role="dialog" aria-modal="true" aria-labelledby="themeModalTitle">
+    <header class="modal-head">
+      <h3 id="themeModalTitle">自定义主题</h3>
+      <button class="icon-btn ghost" id="themeModalClose" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+    </header>
+    <div class="modal-body">
+      <div class="field">
+        <label>名称</label>
+        <input id="themeName" class="text-input" type="text" maxlength="24" placeholder="自定义主题" autocomplete="off">
+      </div>
+      <div class="theme-picks">
+        <div class="pick">
+          <div class="pick-shot" id="pickPi"><span>pi 头像</span></div>
+          <button class="btn ghost" data-pick="piAvatar">选择图片</button>
+        </div>
+        <div class="pick">
+          <div class="pick-shot" id="pickMe"><span>我的头像</span></div>
+          <button class="btn ghost" data-pick="meAvatar">选择图片</button>
+        </div>
+        <div class="pick">
+          <div class="pick-shot" id="pickBg"><span>背景图</span></div>
+          <button class="btn ghost" data-pick="bg">选择图片</button>
+        </div>
+      </div>
+      <p class="note">图片会另存为副本（<span class="mono">pi-avatar-xx / me-avatar-xx / bg-xx</span>），配色从背景图主色自动生成，不用手调。</p>
+    </div>
+    <footer class="modal-foot">
+      <span class="muted" id="themeModalHint"></span>
+      <button class="btn ghost" id="themeModalCancel">取消</button>
+      <button class="btn" id="themeModalSave">保存并应用</button>
+    </footer>
+  </div>
+</div>
+
 <script>
 window.addEventListener("error", (e) => { window.__bootError = (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || ""); });
 window.addEventListener("unhandledrejection", (e) => { window.__bootError = "reject: " + (e.reason && e.reason.message || e.reason); });
 </script>
 <script type="module" src="app.js"></script>
+
+<div class="sess-menu" id="sessMenu" hidden></div>
+<div class="input-menu" id="inputMenu" hidden role="menu" aria-label="输入框操作">
+  <button type="button" data-act="cut" role="menuitem"><span>剪切</span><span class="k">Ctrl+X</span></button>
+  <button type="button" data-act="copy" role="menuitem"><span>复制</span><span class="k">Ctrl+C</span></button>
+  <button type="button" data-act="paste" role="menuitem"><span>粘贴</span><span class="k">Ctrl+V</span></button>
+  <div class="sep"></div>
+  <button type="button" data-act="selectall" role="menuitem"><span>全选</span><span class="k">Ctrl+A</span></button>
+</div>
 </body>
 </html>

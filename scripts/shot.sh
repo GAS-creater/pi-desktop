@@ -2,7 +2,7 @@
 # 用无头 Edge 截 UI 预览图到 D:\pi-desk-预览
 # 用法: ./scripts/shot.sh [端口]
 set -e
-PORT="${1:-8899}"
+PORT="${1:-8900}"
 EDGE="/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
 OUT_WIN='D:\pi-desk-预览'
 OUT_WSL='/mnt/d/pi-desk-预览'

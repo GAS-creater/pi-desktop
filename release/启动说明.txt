@@ -1,5 +1,5 @@
-pi desktop —— pi 的桌面工作台 + 桌宠
-====================================
+pi desktop v1.0.0 —— pi 的桌面工作台 + 桌宠
+=============================================
 
 双击 pi-desktop.exe。一个程序做两件事：
   1. 主窗口：会话列表 + 聊天（WebView2 原生窗口）
@@ -9,10 +9,10 @@ pi desktop —— pi 的桌面工作台 + 桌宠
 
 目录结构
 --------
-D:\pi-desktop\
+D:\pi-project\pi-desktop\
 ├─ pi-desktop.exe       主程序（也可以放 release\ 里）
 ├─ desktop\             Python 壳
-├─ pet\                 桌宠（pet.ps1 + 8 套皮肤）
+├─ pet\                 桌宠（pet.ps1 + 11 套皮肤）
 ├─ release\             发布版
 └─ 预览\                截图
 
@@ -23,6 +23,14 @@ D:\pi-desktop\
 - 单击查 API 余额、双击换皮肤、右键菜单
 - 毛玻璃状态气泡
 - 空闲/报错抖动
+- 设置-桌宠：皮肤选择为下拉选择器（左侧皮肤名、右侧待机第一帧头部截图），菜单里双击皮肤名就地重命名；导入 zip 支持旧 frames/ 目录结构，也支持 Codex Pet 图集包（pet.json + spritesheet.webp/png，自动切成动作帧 + 16 向注视帧）
+
+v1.0.0 更新摘要
+--------------
+- 工作台 Phase 2/3：审批中心与固定提示条、系统通知/托盘、本次执行时间线、会话重命名/置顶/归档/导出、工作区切换与文件树/搜索、上下文预算与手动压缩
+- 前端 UI 优化：顶栏瘦身与「更多」菜单、状态语义与桌宠权威状态源、统一图标库（game-icon-pack 圆角实心）、弹窗焦点与 aria 无障碍
+- 输入区重做：模型/思考合并为一个选择器，思考强度改为 5 档滑动条（参考 Codex 风格，配色跟随主题），长文本不再中途截断
+- 修复：桌面壳断线自动恢复（/api/health 带 app 标记 + watchdog 自动拉起 WSL 后端）；消息气泡宽度恢复互不越界
 
 依赖
 ----
@@ -34,10 +42,23 @@ D:\pi-desktop\
 %APPDATA%\pi-desktop\
   window.json   主窗口位置
   app.log       主程序日志
-D:\pi-desktop\pet\
-  state.json    pi 状态（扩展写入）
-  skins.json    当前皮肤
-  pet.log       桌宠日志
+D:\pi-project\pi-desktop\pet\
+  state.json         pi 状态（扩展写入）
+  pet.config.json    动画/气泡/TTL 配置，改完 1 秒内热重载
+  pet.events.jsonl   热更新指令队列（state/bubble/skin/reload/config，追加 JSON 行）
+  skins.json         当前皮肤
+  pet.log            桌宠日志
+
+热更新常用指令
+--------------
+# 热改动画参数：直接编辑 pet\pet.config.json 保存即可，无需重启桌宠
+# 追加指令（也可 POST http://127.0.0.1:8900/api/pet/event）：
+{"cmd":"state","state":"review","msg":"嗯…让我想想"}
+{"cmd":"bubble","msg":"嗨～","secs":3}
+{"cmd":"skin","skin":"xiaomi"}
+{"cmd":"reload"}
+
+扩展热更新：改完 pi 扩展后在 pi 里执行 /reload 即可生效。
 
 快捷键
 ------

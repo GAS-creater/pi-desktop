@@ -11,7 +11,17 @@ const MAX_BYTES = 1.5 * 1024 * 1024; // 1.5MB 以上不往面板塞
 const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]);
 
 export function allowedRoots(cwd) {
-  return [resolve(cwd), resolve(homedir(), ".pi")];
+  // 本地桌面应用：除了服务 cwd 与 ~/.pi，也允许预览用户目录、Windows 挂载盘
+  //（/mnt/d 等）和临时目录里的文件 —— 聊天里工具读过的文件常常在这些位置。
+  const roots = [
+    resolve(cwd),
+    resolve(homedir()),
+    resolve("/mnt"),
+    resolve("/tmp"),
+    resolve("/media"),
+    resolve("/var/tmp"),
+  ];
+  return [...new Set(roots)];
 }
 
 function inside(root, target) {
@@ -19,10 +29,29 @@ function inside(root, target) {
   return rel === "" || (!!rel && !rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/** 把常见的 Windows / file:// 路径写法归一化成 WSL 可访问的 POSIX 路径 */
+export function normalizeTargetPath(p) {
+  let s = String(p ?? "").trim();
+  if (!s) return "";
+  if (/^file:\/\//i.test(s)) {
+    try { s = decodeURIComponent(s.replace(/^file:\/\//i, "")); } catch {}
+    if (/^localhost\//i.test(s)) s = s.replace(/^localhost\//i, "/");
+  }
+  // Windows 盘符：D:\xxx 或 D:/xxx → /mnt/d/xxx
+  const drive = /^([A-Za-z]):[\\/](.*)$/.exec(s);
+  if (drive) return `/mnt/${drive[1].toLowerCase()}/${drive[2].replace(/\\/g, "/")}`;
+  // WSL UNC：\\wsl.localhost\Ubuntu\home\... 或 \\wsl$\Ubuntu\... → /home/...
+  const unc = /^\\\\wsl(?:\$|\.localhost)\\[^\\]+(?:\\|\/)(.*)$/i.exec(s);
+  if (unc) return "/" + unc[1].replace(/\\/g, "/");
+  return s;
+}
+
 export function resolveSafe(cwd, p) {
   if (!p) throw new Error("缺少路径");
-  let target = p;
-  if (target.startsWith("~/")) target = join(homedir(), target.slice(2));
+  let target = normalizeTargetPath(p);
+  if (!target) throw new Error("缺少路径");
+  if (target === "~") target = homedir();
+  else if (target.startsWith("~/")) target = join(homedir(), target.slice(2));
   const abs = resolve(cwd, target);
   const roots = allowedRoots(cwd);
   if (!roots.some((r) => inside(r, abs))) throw new Error("路径不在允许范围内");
@@ -31,13 +60,21 @@ export function resolveSafe(cwd, p) {
 
 export function readForPanel(cwd, p) {
   const abs = resolveSafe(cwd, p);
-  const st = statSync(abs);
+  let st;
+  try {
+    st = statSync(abs);
+  } catch (e) {
+    if (e && e.code === "ENOENT") throw new Error(`文件不存在或已删除：${basename(abs) || abs}`);
+    if (e && (e.code === "EACCES" || e.code === "EPERM")) throw new Error("没有权限读取该文件");
+    throw e;
+  }
   if (st.isDirectory()) {
     const entries = readdirSync(abs, { withFileTypes: true })
       .filter((d) => !d.name.startsWith(".git"))
-      .slice(0, 300)
-      .map((d) => ({ name: d.name, dir: d.isDirectory() }));
-    return { path: abs, name: basename(abs), dir: true, entries };
+      .map((d) => ({ name: d.name, dir: d.isDirectory() }))
+      .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name, "zh-CN") : a.dir ? -1 : 1))
+      .slice(0, 300);
+    return { path: abs, name: basename(abs) || abs, dir: true, entries };
   }
   const ext = extname(abs).toLowerCase();
   const kind = IMAGE_EXT.has(ext) ? "image" : "text";
