@@ -9,3 +9,4 @@ pet/balance.json
 pet/quit.flag
 pet/pet.log
 pet/launch.log
+pet/pet.events.jsonl

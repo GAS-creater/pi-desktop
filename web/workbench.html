@@ -1,0 +1,1038 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi 工作台 · 状态机调试</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #161618;
+    --panel: #1f1f22;
+    --panel-2: #28282c;
+    --panel-3: #303036;
+    --border: #3a3a41;
+    --border-soft: #2c2c31;
+    --text: #e8e8ea;
+    --text-dim: #a9a9b2;
+    --text-faint: #777780;
+    --ok: #7fb08a;
+    --warn: #c2a266;
+    --err: #c27d72;
+    --blue: #7c9fd6;
+    --violet: #a48bd6;
+    --accent-soft: rgba(155,155,165,.14);
+    --mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f3eee4;
+    --panel: #faf6ee;
+    --panel-2: #efe9dc;
+    --panel-3: #e7dfcf;
+    --border: #d8cdb9;
+    --border-soft: #e6ddcc;
+    --text: #2b2620;
+    --text-dim: #6a6154;
+    --text-faint: #998f80;
+    --ok: #5d7f68;
+    --warn: #93793f;
+    --err: #96604f;
+    --blue: #5d7fae;
+    --violet: #8168b0;
+    --accent-soft: rgba(139,127,107,.13);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 13px/1.55 -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .muted { color: var(--text-faint); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .wb-top {
+    flex: none; display: flex; align-items: center; gap: 14px;
+    padding: 10px 16px; background: var(--panel);
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .wb-top h1 { margin: 0; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .wb-top .back { font-size: 12.5px; color: var(--text-dim); }
+  .wb-top .top-meta { margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-faint); }
+  .wb-top button { background: transparent; border: 1px solid var(--border-soft); color: var(--text-dim); border-radius: 6px; padding: 3px 8px; cursor: pointer; font: inherit; }
+  .wb-top button:hover { color: var(--text); border-color: var(--border); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 500;
+    border: 1px solid var(--border-soft); color: var(--text-dim);
+    background: var(--panel-2);
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .8; }
+  .badge.running { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, transparent); }
+  .badge.waiting { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  .badge.retrying { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); }
+  .badge.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .badge.failed, .badge.aborted, .badge.interrupted, .badge.error { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+  .badge.offline { color: var(--text-faint); }
+
+  .wb-main { flex: 1; min-height: 0; display: flex; }
+  .wb-side {
+    width: 290px; flex: none; overflow-y: auto;
+    border-right: 1px solid var(--border-soft);
+    background: var(--panel); padding: 12px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .side-head { font-size: 10.5px; text-transform: uppercase; letter-spacing: .8px; color: var(--text-faint); margin-bottom: 7px; display: flex; align-items: center; justify-content: space-between; }
+  .side-block { border-top: 1px solid var(--border-soft); padding-top: 11px; }
+  .run-item {
+    width: 100%; text-align: left; border: 1px solid transparent; background: transparent;
+    color: var(--text-dim); border-radius: 8px; padding: 8px 9px; margin-bottom: 4px; cursor: pointer;
+    font: inherit; font-size: 12px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .run-item:hover { background: var(--panel-2); color: var(--text); }
+  .run-item.selected { background: var(--panel-2); border-color: var(--border); color: var(--text); }
+  .run-item.current { box-shadow: inset 2px 0 0 var(--blue); }
+  .run-item .r1 { display: flex; align-items: center; gap: 6px; }
+  .run-item .rid { font-family: var(--mono); font-size: 10.5px; color: var(--text-faint); margin-left: auto; }
+  .run-item .rprompt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .run-item .rsub { font-size: 10.5px; color: var(--text-faint); }
+  .follow-btn { width: 100%; margin-top: 4px; padding: 5px 8px; font: inherit; font-size: 11px; background: transparent; color: var(--text-dim); border: 1px solid var(--border-soft); border-radius: 6px; cursor: pointer; }
+  .follow-btn:hover { color: var(--text); border-color: var(--border); }
+  .kv { display: grid; grid-template-columns: 76px 1fr; gap: 3px 8px; font-size: 11.5px; }
+  .kv .k { color: var(--text-faint); }
+  .kv .v { color: var(--text-dim); overflow-wrap: anywhere; }
+  .ctx-bar { height: 6px; border-radius: 99px; background: var(--panel-2); overflow: hidden; margin-bottom: 8px; }
+  .ctx-bar i { display: block; height: 100%; background: var(--blue); transition: width .2s; }
+  .ctx-bar.warn i { background: var(--warn); }
+  .ctx-bar.err i { background: var(--err); }
+
+  .wb-content { flex: 1; min-width: 0; overflow-y: auto; padding: 16px 20px 40px; display: flex; flex-direction: column; gap: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+  .card .label { font-size: 10.5px; color: var(--text-faint); margin-bottom: 4px; }
+  .card .value { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card .sub { font-size: 10.5px; color: var(--text-faint); margin-top: 3px; overflow-wrap: anywhere; }
+  .panel { background: var(--panel); border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px 14px; }
+  .panel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .panel-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
+  .panel-head .muted { margin-left: auto; font-size: 11px; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11.5px; color: var(--text-dim); margin-bottom: 10px; }
+  .meta-row span b { color: var(--text-faint); font-weight: 400; margin-right: 4px; }
+  .changes { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+  .change { display: flex; align-items: center; gap: 8px; font-size: 11.5px; background: var(--panel-2); border-radius: 6px; padding: 5px 8px; }
+  .change .k { font-size: 10px; text-transform: uppercase; padding: 1px 5px; border-radius: 4px; background: var(--panel-3); color: var(--text-dim); flex: none; }
+  .change .k.edit { color: var(--blue); }
+  .change .k.write { color: var(--ok); }
+  .change .k.delete { color: var(--err); }
+  .change .p { font-family: var(--mono); font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; }
+  .change-item { border: 1px solid var(--border-soft); border-radius: 8px; background: var(--panel-2); overflow: hidden; }
+  .change-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; padding: 6px 8px; cursor: pointer; }
+  .change-row:hover { background: var(--panel-3); }
+  .change-row .p { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; }
+  .kind-badge { font-family: var(--mono); font-size: 10px; font-weight: 600; width: 18px; text-align: center; border-radius: 4px; padding: 1px 0; background: var(--panel-3); color: var(--text-dim); flex: none; }
+  .kind-badge.edit { color: var(--blue); }
+  .kind-badge.write { color: var(--blue); }
+  .kind-badge.create { color: var(--ok); }
+  .kind-badge.delete { color: var(--err); }
+  .change-row .stat-add { color: var(--ok); font-family: var(--mono); font-size: 10.5px; }
+  .change-row .stat-del { color: var(--err); font-family: var(--mono); font-size: 10.5px; }
+  .change-meta { font-size: 10.5px; color: var(--warn); flex: none; }
+  .change-status { font-size: 10px; border: 1px solid var(--border-soft); border-radius: 999px; padding: 0 6px; color: var(--text-faint); flex: none; }
+  .change-status.pending { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  .change-status.accepted { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .change-status.rolled-back { color: var(--text-faint); }
+  .change-status.stale { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+  .change-actions { display: flex; gap: 4px; flex: none; }
+  .change-head-actions { display: flex; gap: 6px; margin-left: auto; text-transform: none; letter-spacing: 0; }
+  .mini-btn { background: transparent; border: 1px solid var(--border-soft); color: var(--text-dim); border-radius: 5px; padding: 1px 6px; font: inherit; font-size: 10.5px; cursor: pointer; }
+  .mini-btn:hover:not(:disabled) { color: var(--text); border-color: var(--border); }
+  .mini-btn:disabled { opacity: .45; cursor: default; }
+  .mini-btn.ok { color: var(--ok); }
+  .mini-btn.danger { color: var(--err); }
+  .diff-view { border-top: 1px solid var(--border-soft); background: var(--bg); max-height: 420px; overflow: auto; }
+  .diff-view .diff-pre { margin: 0; padding: 8px 10px; font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre; color: var(--text-dim); }
+  .diff-view .diff-msg { margin: 0; padding: 9px 10px; font-size: 11px; color: var(--text-faint); white-space: pre-wrap; }
+  .diff-line { display: block; }
+  .diff-line.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+  .diff-line.del { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
+  .diff-line.hunk { color: var(--blue); }
+  .diff-line.meta { color: var(--text-faint); }
+  .change-note { font-size: 10.5px; color: var(--text-faint); margin: 6px 0 10px; }
+  .steps-title { display: flex; align-items: center; gap: 8px; }
+  .steps-title { font-size: 10.5px; text-transform: uppercase; letter-spacing: .7px; color: var(--text-faint); margin: 12px 0 7px; }
+  .step { border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; background: var(--panel-2); }
+  .step.running { border-color: color-mix(in srgb, var(--blue) 45%, var(--border-soft)); }
+  .step.failed { border-color: color-mix(in srgb, var(--err) 45%, var(--border-soft)); }
+  .step-head { display: flex; align-items: center; gap: 7px; font-size: 11.5px; }
+  .step-idx { font-family: var(--mono); font-size: 10px; color: var(--text-faint); width: 20px; flex: none; }
+  .step-title { font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .step-meta { margin-left: auto; display: flex; align-items: center; gap: 7px; font-size: 10.5px; color: var(--text-faint); flex: none; }
+  .step-body { margin-top: 5px; font-size: 11.5px; color: var(--text-dim); overflow-wrap: anywhere; }
+  .step-body .preview { white-space: pre-wrap; font-family: var(--mono); font-size: 11px; line-height: 1.5; max-height: 92px; overflow: hidden; }
+  .step-body details { margin-top: 4px; }
+  .step-body summary { cursor: pointer; color: var(--text-faint); font-size: 10.5px; }
+  .step-body pre { margin: 5px 0 0; padding: 7px 8px; background: var(--bg); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 10.8px; max-height: 260px; overflow: auto; color: var(--text-dim); }
+  .toolcalls { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; }
+  .toolcall { font-size: 10.5px; background: var(--panel-3); border-radius: 4px; padding: 1px 5px; color: var(--text-dim); }
+  .empty { color: var(--text-faint); font-size: 12px; padding: 8px 0; }
+  .approval { border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border-soft)); border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; background: var(--panel-2); }
+  .approval .a-head { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .approval .a-body { font-size: 11.5px; color: var(--text-dim); margin-top: 4px; white-space: pre-wrap; }
+  .approval .a-options { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .approval .a-opt { font-size: 11px; padding: 2px 7px; border-radius: 5px; background: var(--panel-3); border: 1px solid var(--border-soft); }
+  .approval-history { margin-top: 8px; font-size: 11px; color: var(--text-faint); }
+  .approval-history div { padding: 2px 0; }
+  .ui-line { font-size: 11px; color: var(--text-faint); margin-top: 4px; }
+  .event { display: flex; align-items: flex-start; gap: 8px; font-size: 11px; padding: 3px 0; border-bottom: 1px dashed var(--border-soft); }
+  .event:last-child { border-bottom: 0; }
+  .event .eseq { font-family: var(--mono); color: var(--text-faint); width: 42px; flex: none; }
+  .event .ekind { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--panel-2); color: var(--text-dim); flex: none; }
+  .event .edetail { color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .event details { flex: 1; min-width: 0; }
+  .event summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-faint); }
+  .event pre { margin: 5px 0 0; padding: 6px 8px; background: var(--bg); border-radius: 6px; font-family: var(--mono); font-size: 10.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
+  @media (max-width: 900px) {
+    .wb-main { flex-direction: column; }
+    .wb-side { width: 100%; max-height: 300px; border-right: 0; border-bottom: 1px solid var(--border-soft); }
+    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  /* 可读性增强 */
+  .wb-top { position: sticky; top: 0; z-index: 5; }
+  .wb-top .toolbar-btn { background: transparent; border: 1px solid var(--border-soft); color: var(--text-dim); border-radius: 6px; padding: 3px 8px; cursor: pointer; font: inherit; }
+  .wb-top .toolbar-btn:hover { color: var(--text); border-color: var(--border); }
+  .card { background: linear-gradient(180deg, var(--panel), var(--panel)); border-top: 2px solid var(--border-soft); }
+  .card:nth-child(1) { border-top-color: var(--blue); }
+  .card:nth-child(2) { border-top-color: var(--warn); }
+  .card:nth-child(3) { border-top-color: var(--violet); }
+  .card:nth-child(4) { border-top-color: var(--ok); }
+  .step { position: relative; padding-left: 14px; transition: border-color .15s, background .15s; }
+  .step::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: 8px 0 0 8px; background: var(--border); opacity: .75; }
+  .step.kind-message.role-user::before { background: var(--blue); }
+  .step.kind-message.role-assistant::before { background: var(--violet); }
+  .step.kind-tool::before { background: var(--ok); }
+  .step.kind-compaction::before { background: var(--warn); }
+  .step.kind-retry::before { background: var(--warn); }
+  .step.kind-error::before { background: var(--err); }
+  .step.failed::before { background: var(--err); }
+  .step.running { background: color-mix(in srgb, var(--blue) 7%, var(--panel-2)); }
+  .step.running .step-title::after { content: " …"; color: var(--blue); }
+  .step-head { min-width: 0; }
+  .step-title { min-width: 0; }
+  .step-body pre { border: 1px solid var(--border-soft); }
+  details > summary { user-select: none; }
+  .event { padding: 4px 0; }
+  .event .edetail { color: var(--text-faint); }
+  .run-item { transition: background .12s, border-color .12s; }
+  .run-item.selected { border-color: var(--accent-line, var(--border)); }
+  .badge.waiting { border-style: dashed; }
+  .approval { background: color-mix(in srgb, var(--warn) 7%, var(--panel-2)); }
+  .empty { text-align: left; }
+  .conn-hint { font-size: 10.5px; color: var(--text-faint); margin-left: 4px; }
+
+
+  .port-pill {
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-faint);
+    border: 1px solid var(--border-soft); border-radius: 999px; padding: 1px 7px;
+    font-weight: 400;
+  }
+  .fatal-banner {
+    background: color-mix(in srgb, var(--err) 14%, var(--panel));
+    border: 1px solid color-mix(in srgb, var(--err) 45%, var(--border));
+    color: var(--text); border-radius: 8px; padding: 10px 12px;
+    font-size: 12px; line-height: 1.65;
+  }
+  .fatal-banner[hidden] { display: none; }
+
+</style>
+</head>
+<body>
+  <header class="wb-top">
+    <a class="back" href="/">← 返回对话</a>
+    <h1>工作台状态机 <span class="port-pill" id="portBadge">—</span> <span class="badge offline" id="connBadge">连接中</span></h1>
+    <div class="top-meta">
+      <span>seq <b class="mono" id="seq">0</b></span>
+      <span id="updatedAt">—</span>
+      <button id="refreshBtn" class="toolbar-btn" title="立即刷新">刷新</button>
+      <button id="themeToggle" class="toolbar-btn" title="切换深浅色">◐</button>
+      <a href="/api/workbench/state" target="_blank">原始 JSON</a>
+    </div>
+  </header>
+  <main class="wb-main">
+    <aside class="wb-side">
+      <div>
+        <div class="side-head"><span>Runs</span><span id="runCount">0</span></div>
+        <div id="runs"><div class="empty">暂无 Run</div></div>
+        <button class="follow-btn" id="followBtn">跟随当前 Run</button>
+      </div>
+      <div class="side-block">
+        <div class="side-head">Process</div>
+        <div class="kv" id="processKv"></div>
+      </div>
+      <div class="side-block">
+        <div class="side-head">Context</div>
+        <div class="ctx-bar" id="ctxBar"><i id="ctxFill" style="width:0%"></i></div>
+        <div class="kv" id="contextKv"></div>
+      </div>
+      <div class="side-block">
+        <div class="side-head">Session</div>
+        <div class="kv" id="sessionKv"></div>
+      </div>
+    </aside>
+    <section class="wb-content">
+      <div id="fatalBanner" class="fatal-banner" hidden></div>
+      <div class="cards" id="cards"></div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 id="runTitle">Run</h2>
+          <span id="runStatus" class="badge">—</span>
+          <span class="muted" id="runHint"></span>
+        </div>
+        <div class="meta-row" id="runMeta"></div>
+        <div id="changes"></div>
+        <div class="steps-title">步骤时间线</div>
+        <div id="steps"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>审批与扩展 UI</h2>
+          <span class="muted" id="approvalInfo"></span>
+        </div>
+        <div id="approvals"></div>
+        <div id="uiInfo"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>事件流</h2>
+          <span class="muted">最近 40 条归一化事件</span>
+        </div>
+        <div id="events"><div class="empty">暂无事件</div></div>
+      </div>
+    </section>
+  </main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtTime = (ts) => {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
+};
+const fmtDT = (ts) => {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
+const fmtDur = (a, b) => {
+  if (!a) return "—";
+  const ms = Math.max(0, (b || Date.now()) - a);
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+};
+const fmtNum = (n) => (n == null ? "—" : Number(n).toLocaleString("zh-CN"));
+const short = (s, n = 220) => {
+  const str = String(s ?? "");
+  return str.length > n ? str.slice(0, n) + "…" : str;
+};
+const OK_STATUS = ["running", "waiting", "retrying", "done", "failed", "aborted", "interrupted"];
+const statusClass = (s) => (OK_STATUS.includes(s) ? s : "offline");
+
+let state = null;
+let events = [];
+let selectedRunId = null;
+let followCurrent = true;
+let openDiffs = new Set();       // `${runId}::${path}` 展开的 diff（刷新期间保留）
+let changesBusy = false;         // 接受/回滚请求进行中
+
+// --- 刷新调度（防重入 / 最小间隔 / 保留展开状态） ---
+let refreshTimer = null;
+let refreshing = false;
+let refreshAgain = false;
+let refreshAgainEvents = false;
+let eventsDirty = false;
+let lastRefreshAt = 0;
+let lastFetchOkAt = 0;
+let openKeys = new Set();
+let contentScroll = 0;
+let sideScroll = 0;
+let resetScrollOnce = false;
+
+// --- WebSocket 状态 ---
+let ws = null;
+let wsOpen = false;
+let wsRetry = 0;
+let lastMsgAt = 0;
+let pingTimer = null;
+let reconnectTimer = null;
+let connMode = "";
+
+const MIN_INTERVAL = 320;
+
+function setConn(mode) {
+  if (connMode === mode) return;
+  connMode = mode;
+  const b = $("connBadge");
+  if (!b) return;
+  const map = {
+    ws: ["WS 已连接", "done"],
+    poll: ["轮询模式", "waiting"],
+    connecting: ["连接中…", "offline"],
+    error: ["无法获取状态", "failed"],
+  };
+  const [text, cls] = map[mode] || map.connecting;
+  b.textContent = text;
+  b.className = "badge " + cls;
+}
+
+function showFatal(msg) {
+  const el = $("fatalBanner");
+  if (!el) return;
+  if (!msg) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false;
+  el.textContent = msg;
+}
+
+function captureUi() {
+  openKeys = new Set();
+  for (const d of document.querySelectorAll("details[data-dkey][open]")) openKeys.add(d.dataset.dkey);
+  const c = document.querySelector(".wb-content");
+  if (c) contentScroll = c.scrollTop;
+  const side = document.querySelector(".wb-side");
+  if (side) sideScroll = side.scrollTop;
+}
+
+function restoreUi() {
+  for (const d of document.querySelectorAll("details[data-dkey]")) {
+    if (openKeys.has(d.dataset.dkey)) d.open = true;
+  }
+  const c = document.querySelector(".wb-content");
+  if (c) c.scrollTop = resetScrollOnce ? 0 : contentScroll;
+  const side = document.querySelector(".wb-side");
+  if (side) side.scrollTop = sideScroll;
+  resetScrollOnce = false;
+}
+
+function scheduleRefresh(delay = 250, includeEvents = false) {
+  if (includeEvents) eventsDirty = true;
+  if (refreshTimer) return;
+  const wait = Math.max(delay, MIN_INTERVAL - (Date.now() - lastRefreshAt), 0);
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    lastRefreshAt = Date.now();
+    const wantEvents = eventsDirty;
+    eventsDirty = false;
+    if (refreshing) {
+      refreshAgain = true;
+      refreshAgainEvents = refreshAgainEvents || wantEvents;
+      return;
+    }
+    refreshing = true;
+    try {
+      const pState = fetch("/api/workbench/state", { cache: "no-store" }).then((r) => {
+        if (!r.ok) {
+          const err = new Error("HTTP " + r.status);
+          err.status = r.status;
+          throw err;
+        }
+        return r.json();
+      });
+      const pEvents = wantEvents
+        ? fetch("/api/workbench/events?limit=40", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null))
+        : Promise.resolve(null);
+      const [s, ev] = await Promise.all([pState, pEvents]);
+      if (!s || !Array.isArray(s.runs)) throw new Error("bad state payload");
+      state = s;
+      if (ev) events = ev.events || [];
+      lastFetchOkAt = Date.now();
+      if (followCurrent && state.currentRunId) selectedRunId = state.currentRunId;
+      if (!selectedRunId || !state.runs.some((x) => x.id === selectedRunId)) {
+        selectedRunId = state.currentRunId || (state.runs[state.runs.length - 1] || {}).id || null;
+      }
+      showFatal("");
+      setConn(wsOpen ? "ws" : "poll");
+      render();
+    } catch (e) {
+      if (e && e.status === 404) {
+        setConn("error");
+        showFatal(`当前后端 ${location.host} 没有 /api/workbench/state：这个端口还在跑旧代码，或者不是 pi-desktop 后端。请重启该端口的后端后再刷新页面。`);
+      } else if (!wsOpen) {
+        setConn("error");
+        showFatal("");
+      }
+    } finally {
+      refreshing = false;
+      if (refreshAgain) {
+        const want = refreshAgainEvents;
+        refreshAgain = false;
+        refreshAgainEvents = false;
+        scheduleRefresh(60, want);
+      }
+    }
+  }, wait);
+}
+
+function render() {
+  if (!state) return;
+  captureUi();
+  $("seq").textContent = String(state.seq ?? 0);
+  $("updatedAt").textContent = state.updatedAt ? `更新于 ${fmtTime(state.updatedAt)}` : "—";
+  renderSidebar();
+  renderCards();
+  renderRun();
+  renderApprovals();
+  renderEvents();
+  restoreUi();
+}
+
+function renderSidebar() {
+  const runs = [...(state.runs || [])].reverse();
+  $("runCount").textContent = String(runs.length);
+  $("runs").innerHTML = runs.length ? runs.map((r) => {
+    const cur = r.id === state.currentRunId;
+    const sel = r.id === selectedRunId;
+    return `<button class="run-item${sel ? " selected" : ""}${cur ? " current" : ""}" data-id="${esc(r.id)}">
+      <div class="r1"><span class="badge ${statusClass(r.status)}">${esc(r.status)}</span><span class="rid">${esc(r.id)}</span></div>
+      <div class="rprompt">${esc(r.promptPreview || "（无提示词）")}</div>
+      <div class="rsub">${r.steps.length} 步 · ${r.changes.length} 改动 · ${fmtDur(r.startedAt, r.endedAt)}</div>
+    </button>`;
+  }).join("") : '<div class="empty">暂无 Run</div>';
+  for (const b of document.querySelectorAll(".run-item")) {
+    b.onclick = () => {
+      selectedRunId = b.dataset.id;
+      followCurrent = false;
+      resetScrollOnce = true;
+      render();
+    };
+  }
+  $("followBtn").textContent = followCurrent ? "跟随当前 Run ✓" : "跟随当前 Run";
+  $("followBtn").onclick = () => {
+    followCurrent = true;
+    selectedRunId = state.currentRunId;
+    resetScrollOnce = true;
+    render();
+  };
+
+  const p = state.process || {};
+  $("processKv").innerHTML = `
+    <span class="k">phase</span><span class="v">${esc(p.phase || "—")} ${p.alive ? "· alive" : "· not alive"}</span>
+    <span class="k">pid</span><span class="v mono">${esc(p.pid ?? "—")}</span>
+    <span class="k">cwd</span><span class="v mono">${esc(p.cwd || "—")}</span>
+    <span class="k">booted</span><span class="v">${fmtDT(p.bootedAt)}</span>
+  `;
+
+  const c = state.context || {};
+  const pct = Math.max(0, Math.min(100, Number(c.percent) || 0));
+  $("ctxFill").style.width = pct + "%";
+  $("ctxBar").className = "ctx-bar" + (pct >= 85 ? " err" : pct >= 65 ? " warn" : "");
+  const tok = c.sessionTokens || {};
+  $("contextKv").innerHTML = `
+    <span class="k">占用</span><span class="v">${pct.toFixed(1)}% · ${fmtNum(c.tokens)} / ${fmtNum(c.contextWindow)}</span>
+    <span class="k">消息</span><span class="v">${fmtNum(c.totalMessages)}（u ${fmtNum(c.userMessages)} / a ${fmtNum(c.assistantMessages)}）</span>
+    <span class="k">工具</span><span class="v">${fmtNum(c.toolCalls)} 次 / ${fmtNum(c.toolResults)} 结果</span>
+    <span class="k">会话 token</span><span class="v">in ${fmtNum(tok.input)} · out ${fmtNum(tok.output)} · cache ${fmtNum(tok.cacheRead)}</span>
+    <span class="k">cost</span><span class="v">${c.cost == null ? "—" : "$" + Number(c.cost).toFixed(4)}</span>
+  `;
+
+  const s = state.session || {};
+  $("sessionKv").innerHTML = `
+    <span class="k">id</span><span class="v mono" title="${esc(s.id || "")}">${esc(short(s.id || "—", 24))}</span>
+    <span class="k">name</span><span class="v">${esc(s.name || "—")}</span>
+    <span class="k">model</span><span class="v">${esc(s.model ? `${s.model.provider || ""}/${s.model.id || ""}` : "—")}</span>
+    <span class="k">thinking</span><span class="v">${esc(s.thinkingLevel || "—")}</span>
+    <span class="k">streaming</span><span class="v">${s.isStreaming ? "yes" : "no"} · compacting ${s.isCompacting ? "yes" : "no"}</span>
+    <span class="k">messages</span><span class="v">${fmtNum(s.messageCount)} · pending ${fmtNum(s.pendingMessageCount)}</span>
+  `;
+}
+
+function getSelectedRun() {
+  if (!state) return null;
+  return (state.runs || []).find((r) => r.id === selectedRunId) || null;
+}
+
+function renderCards() {
+  const run = getSelectedRun();
+  const pending = state.approvals?.pending || [];
+  const q = state.queue || {};
+  const tok = state.context?.sessionTokens || {};
+  const cost = state.context?.cost;
+  $("cards").innerHTML = `
+    <div class="card">
+      <div class="label">选中 Run 状态</div>
+      <div class="value">${esc(run ? run.status : "—")}</div>
+      <div class="sub">${run ? `${run.steps.length} 步 · ${run.changes.length} 改动 · ${run.turns} turns` : "暂无 Run"}</div>
+    </div>
+    <div class="card">
+      <div class="label">待审批</div>
+      <div class="value" style="color:${pending.length ? "var(--warn)" : "var(--ok)"}">${pending.length}</div>
+      <div class="sub">历史 ${state.approvals?.history?.length || 0} 条</div>
+    </div>
+    <div class="card">
+      <div class="label">上下文占用</div>
+      <div class="value">${(Number(state.context?.percent) || 0).toFixed(1)}%</div>
+      <div class="sub">${fmtNum(state.context?.tokens)} / ${fmtNum(state.context?.contextWindow)}</div>
+    </div>
+    <div class="card">
+      <div class="label">会话累计</div>
+      <div class="value">${fmtNum(tok.total || 0)}</div>
+      <div class="sub">${cost == null ? "cost —" : "cost $" + Number(cost).toFixed(4)} · 队列 ${(q.steering || []).length + (q.followUp || []).length}</div>
+    </div>
+  `;
+}
+
+function renderRun() {
+  const run = getSelectedRun();
+  $("runTitle").textContent = run ? `Run ${run.id}` : "Run";
+  const st = $("runStatus");
+  st.textContent = run ? run.status : "—";
+  st.className = "badge " + (run ? statusClass(run.status) : "offline");
+  $("runHint").textContent = run ? `${fmtDT(run.startedAt)} → ${run.endedAt ? fmtDT(run.endedAt) : "进行中"}` : "请在左侧选择 Run";
+  if (!run) {
+    $("runMeta").innerHTML = "";
+    $("changes").innerHTML = "";
+    $("steps").innerHTML = '<div class="empty">暂无 Run</div>';
+    return;
+  }
+  const u = run.usage || {};
+  $("runMeta").innerHTML = `
+    <span><b>耗时</b>${fmtDur(run.startedAt, run.endedAt)}</span>
+    <span><b>turns</b>${run.turns} · <b>agentRuns</b>${run.agentRuns}</span>
+    <span><b>tokens</b>in ${fmtNum(u.input)} · out ${fmtNum(u.output)} · cache ${fmtNum(u.cacheRead)} · total ${fmtNum(u.totalTokens)}</span>
+    <span><b>cost</b>$${Number(u.cost || 0).toFixed(4)}</span>
+    ${run.error ? `<span style="color:var(--err)"><b>error</b>${esc(run.error)}</span>` : ""}
+    <span><b>prompt</b>${esc(short(run.promptPreview || "—", 140))}</span>
+  `;
+  renderChanges(run);
+  const steps = run.steps || [];
+  $("steps").innerHTML = steps.length ? steps.map((s, i) => renderStep(s, i, run)).join("") : '<div class="empty">这个 Run 还没有步骤</div>';
+}
+
+function kindLabel(c) {
+  if (c.kind === "create") return "A";
+  if (c.kind === "delete") return "D";
+  return "M";
+}
+
+function changeStatusLabel(status) {
+  if (status === "pending") return "待确认";
+  if (status === "accepted") return "已接受";
+  if (status === "rolled-back") return "已回滚";
+  if (status === "stale") return "运行后又被修改";
+  return status || "—";
+}
+
+function reasonLabel(reason) {
+  const map = {
+    stale: "文件在运行后又被修改，需要确认后强制回滚",
+    binary: "二进制文件，需手动处理",
+    "too-large": "文件过大，需手动处理",
+    "no-backup": "缺少检查点备份，需手动处理",
+    "no-checkpoint": "缺少检查点，需手动处理",
+    "checkpoint-error": "检查点备份失败，需手动处理",
+    "already-rolled-back": "已经回滚过",
+    "is-directory": "目标是目录，已跳过",
+    "path-mismatch": "路径校验不通过",
+    "unsafe-target": "路径边界校验不通过",
+    "unsafe-backup": "备份路径校验不通过",
+    error: "操作出错",
+  };
+  return map[reason] || reason || "未知原因";
+}
+
+function renderDiff(unified) {
+  const lines = String(unified || "").split("\n");
+  const body = lines.map((line) => {
+    let cls = "ctx";
+    if (line.startsWith("@@")) cls = "hunk";
+    else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) cls = "meta";
+    else if (line.startsWith("+")) cls = "add";
+    else if (line.startsWith("-")) cls = "del";
+    else if (line.startsWith("\\")) cls = "meta";
+    return `<span class="diff-line ${cls}">${esc(line) || " "}</span>`;
+  }).join("\n");
+  return `<pre class="diff-pre">${body}</pre>`;
+}
+
+function renderChanges(run) {
+  const box = $("changes");
+  const changes = run.changes || [];
+  const bashSteps = (run.steps || []).filter((s) => s.kind === "tool" && /^(bash|shell|exec)$/i.test(s.toolName || ""));
+  const hasBash = bashSteps.length > 0;
+  if (!changes.length) {
+    box.innerHTML = hasBash
+      ? `<div class="change-note">本 Run 只执行了命令或没有文件工具改动；bash 直接改动的文件无法自动追踪，请手动检查。</div>`
+      : "";
+    return;
+  }
+  let html = `<div class="steps-title">文件改动（${changes.length}）
+    <span class="change-head-actions">
+      <button class="mini-btn ok" data-act="all-accept" data-run="${esc(run.id)}" ${changesBusy ? "disabled" : ""}>全部接受</button>
+      <button class="mini-btn danger" data-act="all-rollback" data-run="${esc(run.id)}" ${changesBusy ? "disabled" : ""}>全部回滚</button>
+    </span>
+  </div>`;
+  if (run.baseline && run.baseline.isRepo === false) {
+    html += `<div class="change-note">非 git 目录：改动通过检查点备份对比生成，回滚依赖备份。</div>`;
+  } else if (run.baseline && Array.isArray(run.baseline.dirty) && run.baseline.dirty.length) {
+    html += `<div class="change-note">Run 开始前工作区已有 ${run.baseline.dirty.length} 个未提交改动，已从本次改动中隔离（按检查点对比）。</div>`;
+  }
+  html += `<div class="changes">` + changes.map((c) => {
+    const key = `${run.id}::${c.path}`;
+    const open = openDiffs.has(key);
+    const d = c.diff || {};
+    const stat = (d.additions != null || d.deletions != null)
+      ? `<span class="stat-add">+${d.additions ?? 0}</span> <span class="stat-del">-${d.deletions ?? 0}</span>`
+      : `<span class="muted">—</span>`;
+    let metaNote = "";
+    if (d.binary) metaNote = "二进制，需手动处理";
+    else if (d.tooLarge) metaNote = "文件过大，需手动处理";
+    else if (d.error) metaNote = "diff 获取失败";
+    if (d.baselineFiltered) metaNote = "仅本次改动";
+    const statusCls = ["pending", "accepted", "rolled-back", "stale"].includes(c.status) ? c.status : "pending";
+    const canAct = c.status !== "rolled-back";
+    let diffHtml = "";
+    if (open) {
+      if (d.unified) diffHtml = renderDiff(d.unified);
+      else if (d.binary) diffHtml = `<pre class="diff-msg">二进制文件不生成 diff，需手动处理。</pre>`;
+      else if (d.tooLarge) diffHtml = `<pre class="diff-msg">文件超过大小上限，不生成 diff，需手动处理。</pre>`;
+      else if (d.error) diffHtml = `<pre class="diff-msg">diff 获取失败：${esc(d.error)}</pre>`;
+      else if (c.diffAt == null) diffHtml = `<pre class="diff-msg">正在采集 diff…</pre>`;
+      else diffHtml = `<pre class="diff-msg">无差异（或内容未变化）</pre>`;
+    }
+    return `<div class="change-item">
+      <div class="change-row" data-act="toggle" data-run="${esc(run.id)}" data-path="${esc(c.path)}">
+        <span class="kind-badge ${esc(c.kind)}" title="${esc(c.kind)}">${kindLabel(c)}</span>
+        <span class="p" title="${esc(c.path)}">${esc(c.relPath || c.path)}</span>
+        ${metaNote ? `<span class="change-meta">${esc(metaNote)}</span>` : `<span>${stat}</span>`}
+        <span class="change-status ${statusCls}">${esc(changeStatusLabel(c.status))}</span>
+        <span class="change-actions">
+          ${canAct ? `<button class="mini-btn ok" data-act="accept" data-run="${esc(run.id)}" data-path="${esc(c.path)}" ${changesBusy ? "disabled" : ""}>接受</button>
+          <button class="mini-btn danger" data-act="rollback" data-run="${esc(run.id)}" data-path="${esc(c.path)}" ${changesBusy ? "disabled" : ""}>回滚</button>` : ""}
+        </span>
+      </div>
+      ${open ? `<div class="diff-view">${diffHtml}</div>` : ""}
+    </div>`;
+  }).join("") + "</div>";
+  if (hasBash) html += `<div class="change-note">包含 bash 命令，其直接改动的文件无法自动追踪，请手动检查。</div>`;
+  box.innerHTML = html;
+}
+
+function toggleChangeDiff(runId, path) {
+  const key = `${runId}::${path}`;
+  if (openDiffs.has(key)) {
+    openDiffs.delete(key);
+    render();
+    return;
+  }
+  openDiffs.add(key);
+  render();
+  const run = getSelectedRun();
+  const ch = run && (run.changes || []).find((c) => c.path === path);
+  if (ch && (!ch.diffAt || ch.afterHash === undefined || ch.afterExists === undefined)) {
+    fetch(`/api/workbench/run/${encodeURIComponent(runId)}/diff?path=${encodeURIComponent(path)}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(() => scheduleRefresh(0, false))
+      .catch(() => {});
+  }
+}
+
+async function changeAction(runId, action, path, force = false) {
+  if (changesBusy) return;
+  changesBusy = true;
+  render();
+  try {
+    const body = {};
+    if (path) body.path = path;
+    if (action === "rollback" && force) body.force = true;
+    const r = await fetch(`/api/workbench/run/${encodeURIComponent(runId)}/changes/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      alert(data.error || `操作失败 (HTTP ${r.status})`);
+    } else if (data.ok === false && data.stale) {
+      const names = (data.skipped || []).map((s) => `- ${s.relPath || s.path}：${reasonLabel(s.reason)}`).join("\n");
+      if (confirm(`以下文件在运行后又被修改过，回滚会覆盖当前内容：\n${names}\n\n确定强制回滚吗？`)) {
+        changesBusy = false;
+        return changeAction(runId, "rollback", path, true);
+      }
+    } else if (data.skipped && data.skipped.length) {
+      const names = data.skipped.map((s) => `- ${s.relPath || s.path}：${reasonLabel(s.reason)}${s.error ? `（${s.error}）` : ""}`).join("\n");
+      alert(`部分文件未回滚（已回滚 ${data.rolledBack?.length || 0} 个）：\n${names}`);
+    }
+  } catch (err) {
+    alert("请求失败：" + (err?.message || err));
+  } finally {
+    changesBusy = false;
+    scheduleRefresh(0, false);
+  }
+}
+
+$("changes").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  const act = el.dataset.act;
+  const runId = el.dataset.run;
+  const path = el.dataset.path || null;
+  if (act === "toggle") {
+    if (path) toggleChangeDiff(runId, path);
+    return;
+  }
+  if (act === "accept" || act === "rollback" || act === "all-accept" || act === "all-rollback") {
+    e.preventDefault();
+    e.stopPropagation();
+    const action = act === "accept" || act === "all-accept" ? "accept" : "rollback";
+    changeAction(runId, action, path);
+  }
+});
+
+function detailsBlock(key, summary, content, open = false) {
+  return `<details${open ? " open" : ""} data-dkey="${esc(key)}"><summary>${esc(summary)}</summary><pre>${esc(content)}</pre></details>`;
+}
+
+function renderStep(s, i, run) {
+  const idx = `<span class="step-idx">${i + 1}</span>`;
+  const cls = `step kind-${s.kind || "unknown"}${s.role ? " role-" + s.role : ""}${s.status === "running" ? " running" : ""}${s.status === "failed" ? " failed" : ""}`;
+  let title = s.kind;
+  if (s.kind === "message") title = `消息 · ${s.role === "user" ? "用户" : s.role === "assistant" ? "模型" : s.role}`;
+  else if (s.kind === "tool") title = `工具 · ${s.toolName || "unknown"}`;
+  else if (s.kind === "compaction") title = `压缩 · ${s.reason || ""}`;
+  else if (s.kind === "retry") title = `重试 · ${s.source || ""} #${s.attempt ?? "?"}/${s.maxAttempts ?? "?"}`;
+  else if (s.kind === "error") title = "错误";
+  if (s.kind === "tool" && s.targetPath) title += ` · ${s.targetPath}`;
+  const duration = s.durationMs != null ? `${s.durationMs}ms` : fmtDur(s.startedAt, s.endedAt);
+  const meta = `<span class="step-meta">${s.endedAt || s.status !== "running" ? duration : "进行中…"}</span><span class="badge ${statusClass(s.status)}">${esc(s.status)}</span>`;
+  const kbase = `step-${run.id}-${s.id}`;
+  let body = "";
+  if (s.kind === "message") {
+    const text = s.text || "";
+    const thinking = s.thinking || "";
+    if (text) {
+      body += `<div class="step-body">` + (text.length > 280
+        ? `<div class="preview">${esc(short(text, 280))}</div>${detailsBlock(kbase + "-text", `展开全文（${text.length} 字）`, text)}`
+        : `<div class="preview" style="max-height:none">${esc(text)}</div>`) + `</div>`;
+    }
+    if (thinking) body += `<div class="step-body">${detailsBlock(kbase + "-think", `思考过程（${thinking.length} 字）`, thinking)}</div>`;
+    if (s.toolCalls?.length) body += `<div class="toolcalls">` + s.toolCalls.map((t) => `<span class="toolcall">${esc(t.name)} · ${esc(short(t.argsPreview || "", 90))}</span>`).join("") + `</div>`;
+    if (s.error) body += `<div class="step-body" style="color:var(--err)">${esc(s.error)}</div>`;
+    if (s.usage) body += `<div class="step-body muted">usage: in ${fmtNum(s.usage.input)} · out ${fmtNum(s.usage.output)} · cache ${fmtNum(s.usage.cacheRead)}</div>`;
+  } else if (s.kind === "tool") {
+    if (s.argsPreview) body += `<div class="step-body">${detailsBlock(kbase + "-args", "参数", s.argsPreview, false)}</div>`;
+    if (s.progressPreview && s.status === "running") body += `<div class="step-body"><div class="preview">${esc(short(s.progressPreview, 260))}</div></div>`;
+    if (s.resultPreview) body += `<div class="step-body">${detailsBlock(kbase + "-result", s.isError ? "错误输出" : "结果", s.resultPreview, !!s.isError)}</div>`;
+  } else if (s.kind === "error") {
+    body = `<div class="step-body" style="color:var(--err)">${esc(s.message || "")}<div class="muted">${esc(s.extensionPath || "")} ${esc(s.event || "")}</div></div>`;
+  } else if (s.kind === "compaction") {
+    body = `<div class="step-body">${s.tokensBefore != null ? `tokens: ${fmtNum(s.tokensBefore)} → ${fmtNum(s.tokensAfter)}` : ""} ${esc(s.error || "")}</div>`;
+  } else if (s.kind === "retry") {
+    body = `<div class="step-body">${esc(s.errorMessage || "")}${s.delayMs ? `（等待 ${s.delayMs}ms）` : ""}</div>`;
+  }
+  return `<div class="${cls}">
+    <div class="step-head">${idx}<span class="step-title">${esc(title)}</span>${meta}</div>
+    ${body}
+  </div>`;
+}
+
+function renderApprovals() {
+  const pending = state.approvals?.pending || [];
+  const history = state.approvals?.history || [];
+  $("approvalInfo").textContent = `${pending.length} 个待处理 · ${history.length} 条历史`;
+  let html = "";
+  if (pending.length) {
+    html += pending.map((a) => {
+      let body = "";
+      if (a.message) body += `<div class="a-body">${esc(a.message)}</div>`;
+      if (a.options?.length) body += `<div class="a-options">` + a.options.map((o) => `<span class="a-opt">${esc(o)}</span>`).join("") + `</div>`;
+      return `<div class="approval">
+        <div class="a-head"><span class="badge waiting">${esc(a.method)}</span><b>${esc(a.title || "")}</b><span class="muted mono" style="margin-left:auto">${fmtTime(a.requestedAt)}</span></div>
+        ${body}
+      </div>`;
+    }).join("");
+  } else {
+    html += '<div class="empty">当前没有待处理的扩展 UI 请求</div>';
+  }
+  if (history.length) {
+    const recent = history.slice(-5).reverse();
+    html += `<div class="approval-history">最近历史：` + recent.map((a) =>
+      `<div><span class="badge ${a.status === "answered" ? "done" : a.status === "cancelled" ? "aborted" : "offline"}">${esc(a.status)}</span> ${esc(a.method)} · ${esc(a.title || "")} <span class="muted">${fmtTime(a.resolvedAt || a.requestedAt)}</span>${a.response ? ` → ${esc(JSON.stringify(a.response))}` : ""}</div>`
+    ).join("") + `</div>`;
+  }
+  $("approvals").innerHTML = html;
+  const ui = state.ui || {};
+  const lines = [];
+  if (ui.title) lines.push(`title: ${ui.title}`);
+  for (const [k, v] of Object.entries(ui.status || {})) lines.push(`status[${k}]: ${v}`);
+  if (ui.lastNotification) lines.push(`notify: ${ui.lastNotification.message}${ui.notifications ? ` (${ui.notifications.length})` : ""}`);
+  if (ui.widgets && Object.keys(ui.widgets).length) lines.push(`widgets: ${Object.keys(ui.widgets).join(", ")}`);
+  $("uiInfo").innerHTML = lines.map((l) => `<div class="ui-line">${esc(l)}</div>`).join("");
+}
+
+function renderEvents() {
+  const box = $("events");
+  if (!events.length) {
+    box.innerHTML = '<div class="empty">暂无事件</div>';
+    return;
+  }
+  const reversed = [...events].reverse();
+  // 连续 stats 事件合并，避免刷屏；其余事件原样展示
+  const rows = [];
+  for (const e of reversed) {
+    const last = rows[rows.length - 1];
+    if (e.kind === "stats" && last && last.latest.kind === "stats") {
+      last.count++;
+      last.latest = e;
+    } else {
+      rows.push({ latest: e, count: 1 });
+    }
+  }
+  box.innerHTML = rows.map(({ latest: e, count }) => {
+    const summary = summarizeEvent(e) + (count > 1 ? `  ×${count}` : "");
+    const key = `ev-${e.seq}-${e.ts}`;
+    return `<div class="event">
+      <span class="eseq">#${e.seq}${e.transient ? "*" : ""}</span>
+      <span class="ekind">${esc(e.kind)}${count > 1 ? " ×" + count : ""}</span>
+      <details data-dkey="${esc(key)}"><summary>${esc(summary)}</summary><pre>${esc(JSON.stringify(e.data, null, 2))}</pre></details>
+    </div>`;
+  }).join("");
+}
+
+function summarizeEvent(e) {
+  const d = e.data || {};
+  if (e.kind === "pi") {
+    const t = d.type || "pi";
+    if (t === "message_update") return `${t} ${d.assistantMessageEvent?.type || ""}`;
+    if (d.message?.role) return `${t} · ${d.message.role} ${d.message.stopReason ? "· " + d.message.stopReason : ""}`;
+    if (d.toolName) return `${t} · ${d.toolName} ${d.toolCallId || ""}`;
+    return t;
+  }
+  if (e.kind === "control") return `${d.command} · ${d.ok ? "ok" : "error"} ${d.error || d.note || ""}`;
+  if (e.kind === "process") return `${d.event} ${d.cwd || ""}`;
+  if (e.kind === "session") return `${short(d.id || "", 20)} · ${short(d.model?.id || "", 20)}`;
+  if (e.kind === "stats") return `tokens ${fmtNum(d.tokens)} · ${d.percent ?? "?"}% · msgs ${d.totalMessages ?? 0}`;
+  if (e.kind === "ui_request") return `${d.method} · ${d.title || d.message || ""}`;
+  if (e.kind === "ui_response") return `${d.id} · ${JSON.stringify(d.payload || {})}`;
+  if (e.kind === "model") return d.model?.id || "model";
+  if (e.kind === "baseline") return d.baseline?.isRepo ? `git ${short(d.baseline.head || "", 10)} · dirty ${d.baseline.dirty?.length || 0}` : "non-git";
+  if (e.kind === "change") {
+    const st = (d.changes || []).map((c) => c.status).filter(Boolean)[0];
+    const bits = [];
+    if ((d.changes || []).length) bits.push(`${d.changes.length} 项${st ? " · " + st : ""}`);
+    if ((d.checkpoints || []).length) bits.push(`检查点 ${d.checkpoints.length}`);
+    if (d.action) bits.push(d.action);
+    return `change · ${bits.join(" · ") || "update"}`;
+  }
+  return short(JSON.stringify(d), 120);
+}
+
+function stopPing() {
+  if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+}
+
+function startPing() {
+  stopPing();
+  pingTimer = setInterval(() => {
+    if (!wsOpen) return;
+    if (Date.now() - lastMsgAt > 25000) {
+      try { ws.close(); } catch {}
+      return;
+    }
+    try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+  }, 8000);
+}
+
+function connectWs() {
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  clearTimeout(reconnectTimer);
+  if (connMode !== "ws") setConn(state ? "poll" : "connecting");
+  try {
+    ws = new WebSocket(`ws://${location.host}/ws`);
+  } catch {
+    setConn("poll");
+    scheduleRefresh(0, true);
+    reconnectTimer = setTimeout(connectWs, 1500);
+    return;
+  }
+  ws.onopen = () => {
+    wsOpen = true;
+    wsRetry = 0;
+    lastMsgAt = Date.now();
+    setConn("ws");
+    startPing();
+    try { ws.send(JSON.stringify({ type: "workbench-state" })); } catch {}
+    scheduleRefresh(0, true);
+  };
+  ws.onmessage = (e) => {
+    lastMsgAt = Date.now();
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (m.type === "pong") return;
+    if (m.type === "workbench-event") {
+      const transient = !!m.data?.transient;
+      scheduleRefresh(transient ? 450 : 140, !transient);
+    } else if (m.type === "workbench") {
+      scheduleRefresh(260, false);
+    } else if (m.type === "workbench-state" && m.data) {
+      state = m.data;
+      if (followCurrent && state.currentRunId) selectedRunId = state.currentRunId;
+      scheduleRefresh(80, true);
+    } else if (m.type === "snapshot") {
+      scheduleRefresh(300, false);
+    }
+  };
+  ws.onclose = () => {
+    wsOpen = false;
+    stopPing();
+    setConn("poll");
+    scheduleRefresh(0, true);
+    const wait = Math.min(6000, 600 + wsRetry * 500);
+    wsRetry++;
+    reconnectTimer = setTimeout(connectWs, wait);
+  };
+  ws.onerror = () => {
+    try { ws.close(); } catch {}
+  };
+}
+
+$("refreshBtn").onclick = () => scheduleRefresh(0, true);
+$("themeToggle").onclick = () => {
+  const cur = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = cur;
+  try { localStorage.setItem("wb-theme", cur); } catch {}
+};
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    scheduleRefresh(0, true);
+    if (!wsOpen) connectWs();
+  }
+});
+window.addEventListener("online", () => { if (!wsOpen) connectWs(); scheduleRefresh(0, true); });
+
+(async function init() {
+  const port = location.port || (location.protocol === "https:" ? "443" : "80");
+  $("portBadge").textContent = ":" + port;
+  document.title = "pi 工作台 :" + port + " · 状态机调试";
+  try {
+    const saved = localStorage.getItem("wb-theme");
+    if (saved === "dark" || saved === "light") document.documentElement.dataset.theme = saved;
+    else {
+      const r = await fetch("/api/settings", { cache: "no-store" });
+      const d = await r.json();
+      document.documentElement.dataset.theme = d.settings?.theme === "light" ? "light" : "dark";
+    }
+  } catch {}
+  setConn("connecting");
+  scheduleRefresh(0, true);
+  connectWs();
+  // 兜底轮询：WS 断开时 2 秒拉一次；WS 正常时 5 秒校准一次（防漏事件）
+  setInterval(() => {
+    if (document.hidden) return;
+    if (!wsOpen) scheduleRefresh(0, true);
+    else if (Date.now() - lastFetchOkAt > 5000) scheduleRefresh(0, true);
+  }, 2000);
+})();
+</script>
+</body>
+</html>

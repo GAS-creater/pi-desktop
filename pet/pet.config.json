@@ -1,0 +1,14 @@
+{
+  "ttl": 20,
+  "states": {
+    "idle":            { "fps": 4,  "hold": 0,   "pingpong": true,  "bubble": "我在待机哦～" },
+    "running":         { "fps": 12, "hold": 0,   "pingpong": false, "bubble": "正在努力干活…" },
+    "running-right":   { "fps": 12, "hold": 0,   "pingpong": false, "bubble": "冲刺中…" },
+    "running-left":    { "fps": 12, "hold": 0,   "pingpong": false, "bubble": "冲刺中…" },
+    "review":          { "fps": 6,  "hold": 0,   "pingpong": true,  "bubble": "嗯…让我想想" },
+    "waiting":         { "fps": 3,  "hold": 0,   "pingpong": true,  "bubble": "需要你确认哦～" },
+    "failed":          { "fps": 4,  "hold": 6.0, "pingpong": true,  "bubble": "哎哟，出错了…" },
+    "waving":          { "fps": 8,  "hold": 3.0, "pingpong": false, "bubble": "嗨～" },
+    "jumping":         { "fps": 12, "hold": 1.8, "pingpong": false, "bubble": "耶！" }
+  }
+}

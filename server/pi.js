@@ -19,14 +19,17 @@ export class PiSession extends EventEmitter {
   #started = false;
   #stopping = false;
 
-  constructor({ cwd = process.cwd(), piPath = "pi", args = [] } = {}) {
+  constructor({ cwd = process.cwd(), piPath = "pi", args = [], env = {} } = {}) {
     super();
     this.cwd = cwd;
     this.piPath = piPath;
     this.baseArgs = args;
+    this.extraEnv = env;
     this.alive = false;
     this.uiRequests = new Map(); // id -> request，等前端回 extension_ui_response
   }
+
+  get pid() { return this.#proc?.pid || null; }
 
   async start() {
     if (this.#started) return this;
@@ -36,7 +39,7 @@ export class PiSession extends EventEmitter {
     this.#proc = spawn(this.piPath, args, {
       cwd: this.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
+      env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1", ...this.extraEnv },
     });
 
     this.#proc.stdout.on("data", (chunk) => this.#onData(chunk));
@@ -104,6 +107,10 @@ export class PiSession extends EventEmitter {
     if (!this.#proc || this.#proc.killed) {
       return Promise.reject(new Error("pi 进程未运行"));
     }
+    // get_state 本身就是就绪探针；其余命令在就绪前直接拒绝，避免首屏请求挂到超时
+    if (this.#started && !this.alive && type !== "get_state") {
+      return Promise.reject(new Error("pi 正在启动，请稍候"));
+    }
     const id = `c${++this.#seq}`;
     const rec = { id, type, ...payload };
     return new Promise((resolve, reject) => {
@@ -138,7 +145,12 @@ export class PiSession extends EventEmitter {
 
   setModel(provider, modelId) { return this.command("set_model", { provider, modelId }); }
   setThinkingLevel(level) { return this.command("set_thinking_level", { level }); }
-  compact() { return this.command("compact", {}, 180000); }
+  compact(customInstructions) {
+    const payload = typeof customInstructions === "string" && customInstructions.trim()
+      ? { customInstructions: customInstructions.trim() }
+      : {};
+    return this.command("compact", payload, 180000);
+  }
   switchSession(sessionPath) { return this.command("switch_session", { sessionPath }, 60000); }
   newSession() { return this.command("new_session", {}, 60000); }
   bash(command) { return this.command("bash", { command }, 300000); }

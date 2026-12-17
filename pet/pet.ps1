@@ -8,6 +8,9 @@
 # v1.3.2: 新增皮肤 小米 (xiaomi, 用户自有 Codex Pet v2 包, 自带 16 向注视帧)
 # 视口 192x192（气泡带 50px + 桌宠 142px）；素材仅等比缩放；pi 状态识别 + 拖拽状态
 # 生命周期: 由 launch.ps1 以 -ParentPid 拉起; 父进程退出 / quit.flag 出现 -> 自动关闭
+# v1.3.3: 退出时删掉 quit.flag —— pi-desktop 壳关窗会写这个标记来一起收掉桌宠,
+#         标记留在盘上会让下一次启动的桌宠秒退
+# v1.3.4: 状态文件兼容双路径 + pet.config.json 热重载 + 活动状态 TTL 兜底
 # 用法: powershell -NoProfile -ExecutionPolicy Bypass -File D:\pi-pet\pet.ps1 [-Skin <皮肤名>] [-GazeRadius 520]
 
 param(
@@ -57,6 +60,9 @@ public class LayeredWin {
 $framesRoot = Join-Path $StateDir "frames"          # 兼容旧布局（无 skins 目录时）
 $skinsRoot  = Join-Path $StateDir "skins"           # v0.3.0: 皮肤目录
 $stateFile  = Join-Path $StateDir "state.json"
+$cfgFile    = Join-Path $StateDir "pet.config.json" # 动画/气泡/保持时长热更新
+$eventsFile = Join-Path $StateDir "pet.events.jsonl" # 热更新指令队列（逐行 JSON，追加写入）
+$legacyState = "D:\pi-pet\state.json"               # 旧扩展路径兼容（读取时取 ts 较新者）
 $skinCfg    = Join-Path $StateDir "skins.json"      # 记忆当前皮肤
 $logFile    = Join-Path $StateDir "pet.log"
 if (-not $QuitFile) { $QuitFile = Join-Path $StateDir "quit.flag" }
@@ -110,10 +116,10 @@ $DRAW_Y = $VIEW_H - $DRAW_H
 # ---- 状态配置 ----
 $cfg = [ordered]@{
   idle            = @{ dir="idle";            fps=4;  hold=0.0; pingpong=$true;  bubble="我在待机哦～" }
-  running         = @{ dir="running";         fps=12; hold=2.5; pingpong=$false; bubble="正在努力干活…" }
-  "running-right" = @{ dir="running-right";   fps=12; hold=2.5; pingpong=$false; bubble="冲刺中…" }
-  "running-left"  = @{ dir="running-left";    fps=12; hold=2.5; pingpong=$false; bubble="冲刺中…" }
-  review          = @{ dir="review";          fps=6;  hold=2.5; pingpong=$true;  bubble="嗯…让我想想" }
+  running         = @{ dir="running";         fps=12; hold=0.0; pingpong=$false; bubble="正在努力干活…" }
+  "running-right" = @{ dir="running-right";   fps=12; hold=0.0; pingpong=$false; bubble="冲刺中…" }
+  "running-left"  = @{ dir="running-left";    fps=12; hold=0.0; pingpong=$false; bubble="冲刺中…" }
+  review          = @{ dir="review";          fps=6;  hold=0.0; pingpong=$true;  bubble="嗯…让我想想" }
   waiting         = @{ dir="waiting";         fps=3;  hold=0.0; pingpong=$true;  bubble="需要你确认哦～" }
   failed          = @{ dir="failed";          fps=4;  hold=6.0; pingpong=$true;  bubble="哎哟，出错了…" }
   waving          = @{ dir="waving";          fps=8;  hold=3.0; pingpong=$false; bubble="嗨～" }
@@ -125,6 +131,35 @@ $dragCfg = @{
   right = @{ dir="running-right"; fps=10; bubble="啊！放我下来～" }
   lift  = @{ dir="jumping";       fps=10; bubble="啊！放我下来～" }
 }
+
+# ---- 热更新: pet.config.json (states 下覆盖 fps/hold/pingpong/bubble/dir, 顶层 ttl 秒) ----
+$script:cfgStamp = $null
+$script:stateTtl = 20.0
+function Sync-PetConfig {
+  try {
+    if (-not (Test-Path $cfgFile)) { return }
+    $stamp = (Get-Item $cfgFile).LastWriteTimeUtc.Ticks
+    if ($stamp -eq $script:cfgStamp) { return }
+    $script:cfgStamp = $stamp
+    $raw = [System.IO.File]::ReadAllText($cfgFile, [System.Text.Encoding]::UTF8) -replace "^\uFEFF", ""
+    $j = $raw | ConvertFrom-Json
+    if ($null -ne $j.ttl) { $script:stateTtl = [double]$j.ttl }
+    if ($j.states) {
+      foreach ($p in $j.states.PSObject.Properties) {
+        $name = [string]$p.Name
+        if (-not $cfg.Contains($name)) { continue }
+        $o = $p.Value
+        if ($null -ne $o.dir) { $cfg[$name].dir = [string]$o.dir }
+        if ($null -ne $o.fps) { $cfg[$name].fps = [double]$o.fps }
+        if ($null -ne $o.hold) { $cfg[$name].hold = [double]$o.hold }
+        if ($null -ne $o.pingpong) { $cfg[$name].pingpong = [bool]$o.pingpong }
+        if ($null -ne $o.bubble) { $cfg[$name].bubble = [string]$o.bubble }
+      }
+    }
+    Log "动画配置已重载 ttl=$($script:stateTtl)s"
+  } catch { Log "动画配置重载失败: $_" }
+}
+Sync-PetConfig
 
 # ---- 气泡主题色（按状态）----
 $script:accentMap = @{
@@ -385,11 +420,13 @@ function Draw-Bubble {
   if (-not $script:bubbleLayout) { return }
   $now = Get-Date
   $age = ($now - $script:bubbleShowAt).TotalSeconds
-  $remain = ($script:bubbleHideAt - $now).TotalSeconds
-  if ($remain -le -0.12) { return }
   $alpha = 1.0
   if ($age -lt 0.18) { $alpha = [Math]::Max(0.0, $age / 0.18) }
-  if ($remain -lt 0.28) { $alpha = [Math]::Min($alpha, [Math]::Max(0.0, $remain / 0.28)) }
+  if ($script:bubbleHideAt) {
+    $remain = ($script:bubbleHideAt - $now).TotalSeconds
+    if ($remain -le -0.12) { return }
+    if ($remain -lt 0.28) { $alpha = [Math]::Min($alpha, [Math]::Max(0.0, $remain / 0.28)) }
+  } elseif (-not $script:bubblePersist) { return }
   if ($alpha -le 0.02) { return }
   $slide = [int][Math]::Round((1.0 - [Math]::Min(1.0, [Math]::Max(0.0, $age / 0.18))) * -6.0)
 
@@ -544,8 +581,12 @@ $form.add_Move({ if ($script:hwnd) { Render-Frame $script:curFrame } })
 
 # ---- 状态机 ----
 $script:cur = "idle"; $script:idx = 0; $script:frameAcc = 0.0
-$script:stateStart = Get-Date; $script:lastPoll = ""
+$script:stateStart = Get-Date; $script:lastPoll = @{}
+$script:lastMsg = ""; $script:stateTs = $null
+$script:evOwnerUntil = [DateTime]::MinValue
+$script:lastEvSeq = [long]-1
 $script:bubbleText = ""; $script:bubbleLayout = $null
+$script:bubblePersist = $false
 $script:bubbleShowAt = Get-Date; $script:bubbleHideAt = $null
 $script:curFrame = $null
 $script:dragging = $false
@@ -558,14 +599,19 @@ $script:shakeUntil = [DateTime]::MinValue
 function Show-Bubble([string]$text, [double]$seconds = 3.0) {
   $t = Convert-ToDisplayText $text
   if ([string]::IsNullOrEmpty($t)) {
-    $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null
+    $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null; $script:bubblePersist = $false
     return
   }
   $script:bubbleText = $t
   try { $script:bubbleLayout = New-BubbleLayout $t }
   catch { Log "气泡版式异常: $_"; $script:bubbleLayout = $null; $script:bubbleText = "" }
   $script:bubbleShowAt = Get-Date
-  $script:bubbleHideAt = (Get-Date).AddSeconds($seconds)
+  if ($seconds -le 0) {
+    # 持久气泡（等待确认 / 失败）：保持到状态改变或用户处理
+    $script:bubbleHideAt = $null; $script:bubblePersist = $true
+  } else {
+    $script:bubbleHideAt = (Get-Date).AddSeconds($seconds); $script:bubblePersist = $false
+  }
 }
 
 # ---- v1.3.0 左键单击: 查余额 ----
@@ -605,12 +651,16 @@ function Set-PetState([string]$name, [string]$msg) {
     if ($frames.ContainsKey("idle")) { $name = "idle" } else { return }
   }
   $script:cur = $name; $script:idx = 0; $script:frameAcc = 0.0; $script:stateStart = Get-Date
+  $script:stateTs = $null
   $script:curFrame = $frames[$name][0]
   $script:gazing = $false; $script:gazeIdx = -1
   if ($name -eq "failed") { $script:shakeUntil = (Get-Date).AddMilliseconds(900); Log "报错 -> 摇头抖动 0.9s" }   # 报错: 摇头抖动
   if ($script:accentMap.ContainsKey($name)) { $script:accent = $script:accentMap[$name] }
-  if (-not [string]::IsNullOrEmpty($msg)) { Show-Bubble $msg }
-  elseif ($cfg.Contains($name)) { Show-Bubble $cfg[$name].bubble }
+  $bubbleTxt = if (-not [string]::IsNullOrEmpty($msg)) { $msg } elseif ($cfg.Contains($name)) { $cfg[$name].bubble } else { "" }
+  if ($bubbleTxt) {
+    if ($name -eq "waiting" -or $name -eq "failed") { Show-Bubble $bubbleTxt 0 }
+    else { Show-Bubble $bubbleTxt }
+  }
   Render-Frame $script:curFrame
   Log "state -> $name"
 }
@@ -626,6 +676,90 @@ function Switch-Skin([string]$name) {
   if ($script:accentMap.ContainsKey($script:cur)) { $script:accent = $script:accentMap[$script:cur] }
   Render-Frame $script:curFrame
   Show-Bubble "换装完成，我是$(if ($script:skinMeta[$name]) { $script:skinMeta[$name] } else { $name })"
+}
+
+# 资源热重载: 重新读 pet.config.json + 当前皮肤帧（换帧/改配置不用重启桌宠）
+function Invoke-PetReload {
+  $script:cfgStamp = $null
+  Sync-PetConfig
+  try {
+    Load-Skin $script:curSkin | Out-Null
+    if (-not $frames.ContainsKey($script:cur) -or $frames[$script:cur].Count -eq 0) { $script:cur = "idle" }
+    if ($frames.ContainsKey($script:cur) -and $frames[$script:cur].Count -gt 0) {
+      $script:idx = 0; $script:frameAcc = 0.0; $script:stateStart = Get-Date
+      $script:curFrame = $frames[$script:cur][0]
+      Render-Frame $script:curFrame
+    }
+    Log "资源热重载完成 (配置 + 皮肤 $($script:curSkin))"
+  } catch { Log "资源热重载失败: $_" }
+}
+
+# ---- 命令文件 pet.events.jsonl: 追加 JSON 行，逐条处理 ----
+# 启动时从当前文件末尾开始，避免重启后重放历史指令
+$script:evOffset = 0
+if (Test-Path $eventsFile) { try { $script:evOffset = [long](Get-Item $eventsFile).Length } catch {} }
+function Read-PetEvents {
+  $out = @()
+  try {
+    if (-not (Test-Path $eventsFile)) { return $out }
+    $fi = Get-Item $eventsFile
+    if ($fi.Length -lt $script:evOffset) { $script:evOffset = 0 }
+    if ($fi.Length -eq $script:evOffset) { return $out }
+    $fs = [System.IO.File]::Open($eventsFile, "Open", "Read", "ReadWrite")
+    try {
+      [void]$fs.Seek($script:evOffset, "Begin")
+      $len = [int]($fs.Length - $script:evOffset)
+      $buf = New-Object byte[] $len
+      [void]$fs.Read($buf, 0, $len)
+    } finally { $fs.Dispose() }
+    $text = [System.Text.Encoding]::UTF8.GetString($buf)
+    $lastNl = $text.LastIndexOf("`n")
+    if ($lastNl -lt 0) { return $out }
+    $consumed = $text.Substring(0, $lastNl + 1)
+    $script:evOffset += [System.Text.Encoding]::UTF8.GetByteCount($consumed)
+    foreach ($line in ($consumed -split "`r?`n")) {
+      if ($line.Trim() -eq "") { continue }
+      try { $out += ($line | ConvertFrom-Json) } catch { Log "事件解析失败: $line" }
+    }
+  } catch { Log "事件读取失败: $_" }
+  return $out
+}
+
+function Invoke-PetEvent($ev) {
+  $cmd = [string]$ev.cmd
+  if ($null -ne $ev.seq) {
+    $seqVal = [long]-1
+    if ([long]::TryParse([string]$ev.seq, [ref]$seqVal)) {
+      if ($seqVal -lt $script:lastEvSeq) { return }
+      $script:lastEvSeq = $seqVal
+    }
+  }
+  switch ($cmd) {
+    "state" {
+      $st = [string]$ev.state
+      $msg = if ($null -ne $ev.msg) { [string]$ev.msg } else { "" }
+      $persist = ($st -eq "waiting" -or $st -eq "failed" -or $ev.persistent -eq $true)
+      if ($frames.ContainsKey($st) -and $frames[$st].Count -gt 0) {
+        if ($st -ne $script:cur) { Set-PetState $st $msg }
+        elseif ($msg -and $msg -ne $script:lastMsg) {
+          if ($persist) { Show-Bubble $msg 0 } else { Show-Bubble $msg }
+        }
+        if ($ev.authoritative -eq $true) { $script:evOwnerUntil = (Get-Date).AddSeconds(6) }
+      } else { Log "事件状态未知: $st" }
+      if ($null -ne $ev.ts) {
+        $tsMs = 0; [void][long]::TryParse([string]$ev.ts, [ref]$tsMs)
+        if ($tsMs -gt 0) { $script:stateTs = [DateTimeOffset]::FromUnixTimeMilliseconds($tsMs).LocalDateTime }
+      }
+    }
+    "bubble" {
+      $secs = if ($null -ne $ev.secs) { [double]$ev.secs } else { 4.0 }
+      Show-Bubble ([string]$ev.msg) $secs
+    }
+    "skin" { Switch-Skin ([string]$ev.skin) }
+    "reload" { Invoke-PetReload }
+    "config" { $script:cfgStamp = $null; Sync-PetConfig }
+    default { Log "未知事件 cmd=$cmd" }
+  }
 }
 
 function Close-Pet([string]$reason) {
@@ -723,8 +857,11 @@ $bubbleTimer.add_Tick({
   if ($script:closing) { return }
   if ($script:bubbleText) {
     if ($script:bubbleHideAt -and (Get-Date) -gt $script:bubbleHideAt.AddMilliseconds(160)) {
-      $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null
+      $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null; $script:bubblePersist = $false
       Render-Frame $script:curFrame
+    } elseif ($script:bubblePersist) {
+      # 持久气泡：淡入完成后交给动画定时器按状态帧率重绘，避免 30fps 空转
+      if (((Get-Date) - $script:bubbleShowAt).TotalSeconds -le 0.35) { Render-Frame $script:curFrame }
     } else {
       Render-Frame $script:curFrame
     }
@@ -750,23 +887,56 @@ $balTimer.add_Tick({
 })
 $balTimer.Start()
 
-# ---- 轮询 state.json (pi 扩展写入) ----
+# ---- 轮询 state.json (pi 扩展写入; 新路径 + 旧 D:\pi-pet 兼容, 取 ts 较新者) ----
 $pollTimer = New-Object System.Windows.Forms.Timer
 $pollTimer.Interval = 400
 $pollTimer.add_Tick({
   if ($script:closing) { return }
   try {
-    if (Test-Path $stateFile) {
-      $raw = [System.IO.File]::ReadAllText($stateFile, [System.Text.Encoding]::UTF8)
-      if ($raw -ne $script:lastPoll) {
-        $script:lastPoll = $raw
+    $changed = @()
+    foreach ($f in @($stateFile, $legacyState)) {
+      if (-not $f -or -not (Test-Path $f)) { continue }
+      try {
+        $raw = [System.IO.File]::ReadAllText($f, [System.Text.Encoding]::UTF8)
+        if ($script:lastPoll[$f] -eq $raw) { continue }
         $j = $raw | ConvertFrom-Json
-        if ($j.state -and $j.state -ne $script:cur) { Set-PetState $j.state $j.msg }
+        if (-not $j.state) { continue }
+        $script:lastPoll[$f] = $raw
+        $changed += @{ j = $j; f = $f }
+      } catch {}
+    }
+    if ($changed.Count -gt 0 -and (Get-Date) -ge $script:evOwnerUntil) {
+      $best = $changed | Sort-Object { [long]$_.j.ts } -Descending | Select-Object -First 1
+      $j = $best.j
+      $st = [string]$j.state
+      $msg = if ($null -ne $j.msg) { [string]$j.msg } else { "" }
+      $tsMs = 0; [void][long]::TryParse([string]$j.ts, [ref]$tsMs)
+      if ($st -ne $script:cur) {
+        Set-PetState $st $msg
+      } elseif ($msg -and $msg -ne $script:lastMsg) {
+        Show-Bubble $msg
+      }
+      $script:lastMsg = $msg
+      if ($tsMs -gt 0) { $script:stateTs = [DateTimeOffset]::FromUnixTimeMilliseconds($tsMs).LocalDateTime }
+    }
+    foreach ($ev in @(Read-PetEvents)) { try { Invoke-PetEvent $ev } catch { Log "事件执行失败: $_" } }
+    # 兜底: 活动状态超过 ttl 没有新状态/心跳就回待机
+    if ($script:stateTs -and $script:stateTtl -gt 0 -and $script:cur -notin @("idle","waiting","failed","waving","jumping")) {
+      $age = ((Get-Date) - $script:stateTs).TotalSeconds
+      if ($age -gt $script:stateTtl) {
+        Log ("state TTL 过期 ({0:N1}s) -> idle" -f $age)
+        Set-PetState "idle" ""
       }
     }
   } catch { Log "轮询错误: $_" }
 })
 $pollTimer.Start()
+
+# ---- 动画配置热重载 (每秒比对 pet.config.json mtime) ----
+$cfgTimer = New-Object System.Windows.Forms.Timer
+$cfgTimer.Interval = 1000
+$cfgTimer.add_Tick({ if (-not $script:closing) { Sync-PetConfig } })
+$cfgTimer.Start()
 
 # ---- 生命周期看门狗: 父进程(launch.ps1)退出 或 quit.flag 出现 -> 关闭 ----
 $script:parentProc = $null
@@ -894,12 +1064,15 @@ $form.KeyPreview = $true
 $form.add_FormClosed({
   $script:closing = $true
   Log "客户端退出"
+  # 收掉退出标记: 标记是壳/启动器写的, 但清理得由自己负责,
+  # 否则残留的标记会让下一次启动的桌宠开屏就退
+  if ($QuitFile) { try { Remove-Item $QuitFile -Force -ErrorAction SilentlyContinue } catch {} }
   try { $gfx.Dispose(); $bmp.Dispose() } catch {}
   try { $script:bubbleFont.Dispose() } catch {}
 })
 
 # ---- 启动 ----
-Log "启动 pet 客户端 v1.3.2 (ParentPid=$ParentPid, 注视半径=${GazeRadius}px)"
+Log "启动 pet 客户端 v1.3.4 (ParentPid=$ParentPid, 注视半径=${GazeRadius}px)"
 if ($script:balReady) { Log "余额查询: 就绪 ($($script:balProviders.Count) 个供应商) 配置=$script:balConfigPath" }
 else { Log "余额查询: 未配置 -> 期望 $((Join-Path $StateDir 'balance.json')) (点宠物会提示)" }
 # 先抓一张窗口下方底图（此刻桌宠尚未显示, 抓到的就是纯桌面）,

@@ -3,6 +3,6 @@
 set -e
 cd "$(dirname "$0")/.."
 CWD="${1:-$PWD}"
-PORT="${2:-8899}"
+PORT="${2:-8900}"
 echo "pi-desktop  ->  http://127.0.0.1:${PORT}   (cwd=${CWD})"
 exec node server/index.js --port "$PORT" --cwd "$CWD"

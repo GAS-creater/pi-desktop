@@ -11,15 +11,17 @@ const FILE = join(DIR, "settings.json");
 
 export const DEFAULTS = {
   theme: "dark",              // dark | light | system
+  themes: {
+    active: "",               // 激活的个性化主题 id，空 = 跟随 dark/light
+  },
   chat: {
-    fontSize: 14,
+    fontSize: 16,
     density: "normal",         // compact | normal | relaxed
+    font: "sans",              // sans（默认） | mono（Consolas / Courier New）
     showThinking: true,
     showTools: true,
-    avatarUser: "",            // 图片 URL 或空
-    avatarAssistant: "",
-    bgImage: "",               // /api/asset/bg 或外部 URL
-    bgOpacity: 0.12,
+    // 头像 / 背景图已改为「主题」统一定义（settings.themes），
+    // 这里不再提供单独入口；旧配置里的字段仍留在磁盘上但不再读取。
   },
   pet: {
     autoStart: true,       // 应用启动时自动拉起桌宠（无控制台窗口）

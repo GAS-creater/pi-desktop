@@ -3,8 +3,13 @@
 给 [pi](https://github.com/earendil-works/pi-coding-agent) 做的本地桌面工作台：**会话列表 + 聊天为主**，桌宠独立运行但由它开关和设置。
 
 > 仓库：<https://github.com/GAS-creater/pi-desktop>
-> 状态：v0.5 —— 两个项目合并到一个目录；桌宠回归原版 pet.ps1（完整动画）
-> 预览图：`D:\pi-desktop\预览\`
+> 状态：v1.0.0 —— 工作台 Phase 2/3 + 前端 UI 优化（审批中心 / 本次执行时间线 / 会话管理 / 工作区 / 上下文压缩 / 统一图标库 / 输入区与思考强度滑块重做）
+> 版本号规则：**按打包发布到 Windows 的次数递增，每次 +0.1**（v0.5 → v0.6 → v0.7…），不跟内部开发节奏跳号；
+> 用户说「热更新」时版本号仅象征性 +0.0.1（如 v0.6.1 → v0.6.2），其余打包仍按每次 +0.1；
+> 只在你明确强调“这次是重要更新”时才跳大版本
+> 预览图：`D:\pi-project\pi-desktop\预览\`
+
+> **端口变更（2026-12-17）**：日常实例默认端口由 `8899` 改为 `8900`（避免与小米电脑管家的 `MiPCAudio.exe` 冲突）；调试实例仍为 `8898`。可用 `PI_DESK_PORT` 环境变量或 `--port` 参数临时覆盖。
 
 ---
 
@@ -12,8 +17,8 @@
 
 | 入口 | 说明 |
 |---|---|
-| **原生窗口**（主力） | 双击 `D:\pi-desktop\启动 pi-desktop.vbs`。pywebview + WebView2 开真窗口，**同时自动拉起桌宠**，全程无控制台窗口 |
-| 浏览器 | `http://127.0.0.1:8899`，调试用（看 WebSocket 事件方便） |
+| **原生窗口**（主力） | 双击 `D:\桌面图标\pi-desktop.lnk` → `D:\pi-project\pi-desktop\app\pi-desktop.exe`（onedir）。pywebview + WebView2 开真窗口，**同时自动拉起桌宠**，全程无控制台窗口 |
+| 浏览器 | `http://127.0.0.1:8900`，调试用（看 WebSocket 事件方便） |
 
 两者共用同一个 WSL 后端。壳不重复造后端，只负责开个窗口。
 
@@ -34,7 +39,7 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 ```
 ┌─────────────── WSL ───────────────┐        ┌──────────── Windows ────────────┐
 │  pi-desktop / server              │        │  pi-desktop 壳（pywebview）      │
-│   ├─ express + ws   :8899         │◀───────┼─ WebView2 窗口（不是浏览器）     │
+│   ├─ express + ws   :8900         │◀───────┼─ WebView2 窗口（不是浏览器）     │
 │   ├─ pi --mode rpc（子进程）       │  HTTP  │   深色标题栏 / 任务栏图标         │
 │   │    └─ pi-pet 扩展 ──写 state.json──┐   │   位置记忆 / 单实例 / 拉起后端    │
 │   └─ pet.js ──起停/换肤────────────────┼───┼──▶ pi-pet（PowerShell 桌宠）      │
@@ -43,25 +48,28 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 
 **两个关键分离：**
 
-1. **后端在 WSL、窗口在 Windows**。pi 的登录态、模型配置、项目文件全在 WSL；在 Windows 再装一份 pi 是重复且慢（`\\wsl$` 路径）。WSL2 的 localhost 转发让 Windows 直接访问 `127.0.0.1:8899`，已实测。
+1. **后端在 WSL、窗口在 Windows**。pi 的登录态、模型配置、项目文件全在 WSL；在 Windows 再装一份 pi 是重复且慢（`\\wsl$` 路径）。WSL2 的 localhost 转发让 Windows 直接访问 `127.0.0.1:8900`，已实测。
 2. **窗口壳不跑后端**。壳是纯 UI 宿主，后端可以独立存活（关窗口 ≠ 停服务）。好处是壳极轻，不用为个窗口装 150MB 的 Electron。
 
 ---
 
-## 已实现（v0.2）
+## 已实现（v1.0.0）
 
 **窗口壳**
 - pywebview + WebView2 原生窗口（无地址栏、有任务栏图标）
 - 深色标题栏（DWM `DWMWA_USE_IMMERSIVE_DARK_MODE` + Win11 标题栏配色）
-- 桌宠的 `pet.ico` 当窗口/任务栏图标
+- 桌宠的 `pet.ico` 当窗口/任务栏图标（按部署位置自动找）
 - 单实例互斥（双击多次只开一个）
 - 窗口几何记忆（`%APPDATA%\pi-desktop\window.json`）
-- DPI 感知 + 按逻辑工作区居中
-- 启动时探 `/api/health`，没起来就通过 `wsl.exe` 拉起后端
+- DPI 感知 + 按逻辑工作区居中（ctypes，不再依赖 pythonnet）
+- **先开 splash、后台拉后端**：WSL 冷启动不再白等，端口一通就切前端
+- **SW_HIDE 拉起 WSL**：不再在任务栏留一个 Windows Terminal 窗口
+- **onedir 打包**：省掉 onefile 每次启动的 1–3 秒解压
+- **后端常驻**：`CREATE_BREAKAWAY_FROM_JOB`，关窗口不带走 wsl.exe
 
 **聊天界面**
 - 会话列表：扫 `~/.pi/agent/sessions`，按项目分组，首条用户消息当标题，可搜索
-- 头像可换、用户气泡 6 套低饱和配色、`Ctrl +/-/0` 调字号
+- 头像跟随主题（39px，26 × 150%）、用户气泡 6 套低饱和配色、`Ctrl +/-/0` 调字号
 - 两个主题：深色（深灰 `#1a1a1c`）/ 浅色（浅咖 `#f3eee4`）
 - 侧栏管理：`⋯` 进入管理模式，`✕` 删除对话（连同 `~/.pi/agent/sessions` 里的 jsonl）
 - 新对话自动生成标题（一条 DeepSeek 调用，存 `~/.config/pi-desktop/titles.json`，只生成一次，不覆盖历史）
@@ -70,20 +78,73 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 - 右侧文件面板：点工具卡上的文件名打开，支持文本/图片/目录
 - 切换 / 新建会话（`switch_session` / `new_session`，不重启进程）
 - 流式输出、Markdown、思考过程折叠、工具调用卡片（参数 + 输出，可展开）
-- 插话（`steer`）与中止（`abort`）
-- 模型 / 思考等级切换
+- **插话（`steer`）**：排队时先在当前 pi 回合里插一个虚线占位气泡（带「排队中」标签），后面跟一个 pi 头像的「正在处理插话…」加载气泡；pi 接手时占位气泡原地转正，新回合从它下面接着写（不会再出现「用户消息落到底部、pi 继续写到上一回合气泡里」的错序）
+- 输入框左下角**「导入文件」图标换成 game-pack 的上箭头**（CC0）
+- **「回到最新消息」按钮**：聊天区右下角 32px 圆形按钮（与消息列右缘对齐），滚离底部超过 240px 才出现，点一下平滑回到底部，到底后自动隐藏
+- 中止（`abort`）
+- 模型 / 思考等级切换；**设置-模型里可导入 models.json**（自动合并 + 备份，重启 pi 生效）
 - 审批框：pi 的 `extension_ui_request`（confirm/select/input）渲染成卡片并回包
-- 桌宠控制：状态灯、开关、皮肤切换
-- 深浅色主题
+- 桌宠控制：状态灯、开关、皮肤切换；**设置-桌宠里可打开皮肤目录 / 导入 zip / 删除 / 刷新**
+- **皮肤导入增强 + 改名**：设置-桌宠的皮肤选择照搬个性化主题下拉 UI，左侧皮肤名、右侧待机第一帧头部截图，菜单里**双击皮肤名就地重命名**（改 `info.json` 显示名，不挪目录）；导入 zip 同时支持旧 `frames/` 目录结构和 **Codex Pet 图集包**（`pet.json` + `spritesheet.webp/png`，8×11 网格自动切成状态帧 + 16 向注视帧，webp 由 sharp 解码）
+- **桌宠联动修复 + 热更新（v0.6.2）**：pi-pet 扩展默认写入 `D:\pi-project\pi-desktop\pet\state.json`（兼容旧 `D:\pi-pet\state.json`，取 ts 较新者）；活动状态每 2.5s 心跳，桌宠端 20s TTL 兜底，长思考不再 2.5s 掉回待机；工具气泡带工具名；`pet.config.json` 改完 1s 内热重载（fps/hold/pingpong/bubble/ttl）；`pet.events.jsonl` / `POST /api/pet/event` 追加 JSON 行热发 `state / bubble / skin / reload / config` 指令，桌宠按顺序消费，无需重启
+- 深浅色主题；字号默认 16px（12–22），**可选 Consolas 等宽字体**（`--font-chat`）
+- 聊天里的 http(s) 链接交给系统默认浏览器打开（`/api/open-url`），不在 WebView 里跳走
+- **会话切换优化**：客户端 + 服务端双层历史缓存（按 `路径 + mtime + size`），大会话二次切换 0.2s 内；首次加载有占位提示，连点会排队
+- 设置面板统一的「关闭」按钮固定在右下角
+
+**个性化主题**（设置-外观）
+- 一套主题 = **pi 头像 + 我的头像 + 背景图 + 配色**；配色不写死色值，只存背景主色的 `hue/sat`，由 CSS `hsl()` 现算整套色板（深色/浅色各一套），换背景图即换主题
+- 内置两套：**幽紫**（theme1，277°）/ **霜蓝**（theme2，223°），素材在 `assets/themes/themeN/`，首次启动复制到配置目录
+- **下拉选择器**：左名字，右「pi 头像 + 我的头像 + 主题色」三个圆形；点行即套用，右侧配 重命名 / 删除（二次确认）
+- **＋ 自定义主题**（在「主题」选项卡右边，随宽度自适应换行）→ 选三张图 + 起名（默认「自定义主题x」），背景主色自动提取，保存即套用
+- 聊天背景不透明度 25%（原 18%，太淡），主题 meta 里的旧值 0.18 会自动升级
+- **素材副本**：按 `pi-avatar-xx / me-avatar-xx / bg-xx` 存到 `~/.config/pi-desktop/themes/<id>/`，序号只增不减；「打开素材文件夹」直接看
+- 单独设头像 / 背景图 / 透明度的老入口已下线（都在「外观 - 个性化主题」里整套定义，风格才统一）；旧配置字段仍保留在磁盘上但不读取
+- 图标：`assets/icon.png` → favicon / 侧栏 / 空态用 `web/icon.png`、`web/icon-64.png`；任务栏 & 窗口用 `pet/pet.ico`，打包 exe 用 `assets/icon.ico`（多尺寸 ico，spec 已指向）
+
+**pi 扩展**
+- `extensions/pi-desktop/index.ts`：在 pi 里输入 `/desktop` 打开桌面工作台
+- `extensions/pi-pet/index.ts`：把 pi 生命周期事件写进桌宠 `state.json`（含心跳与工具名气泡）
+- 安装：`./scripts/install-extension.sh`（默认复制 pi-desktop + pi-pet 到 `~/.pi/agent/extensions/`，`/reload` 生效）
+
+## 工作台状态机（基础版）
+
+`server/workbench.js` 把 pi RPC 事件收敛成一份本地状态（Run 状态机 + 事件日志），不额外调用模型。
+
+- **数据目录**：`~/.config/pi-desktop/workbench/`（可用 `PI_WORKBENCH_DIR` 覆盖）
+  - `events.jsonl`：归一化事件追加日志（`process/session/model/stats/control/ui_request/ui_response/pi`），启动时回放重建状态
+  - `state.json`：最新状态快照（防抖落盘）
+  - 不同端口自动隔离：8900 用 `workbench/`，调试实例 8898 用 `workbench-8898/`（也可用 `PI_WORKBENCH_DIR` 手动指定）
+  - 流式增量 `message_update` / `tool_execution_update` 只更新内存，不写事件日志
+- **状态内容**：`process`、`session`、`queue`、`runs`（含 `steps` / `changes` / `usage`）、`approvals.pending/history`、`context`、`ui`、`control`、`lastError`
+- **HTTP 接口**：
+  - `GET /api/workbench/state` 全量状态
+  - `GET /api/workbench/runs?limit=10&full=1` Run 列表（默认摘要）
+  - `GET /api/workbench/run/:id` 单个 Run 详情
+  - `GET /api/workbench/events?limit=100` 最近归一化事件（含 transient）
+  - `GET /api/workbench/dir` 数据目录
+  - `POST /api/workbench/debug/event` 注入一条 pi 事件（或 `{kind:"ui_request",data:{...}}`）调试
+  - `POST /api/workbench/debug/reset` 清空状态与事件日志
+- **WebSocket**：新增 `workbench`（摘要）、`workbench-event`（事件元信息），发送 `{"type":"workbench-state"}` 可拿全量状态；`/api/snapshot` 里也带 `workbench` 摘要
+- 服务重启时会把上次未结束的 Run 标成 `interrupted`，旧弹窗审批标成 `expired`
+- **可视化调试页**：打开 <http://127.0.0.1:8900/workbench.html>（日常实例）或 <http://127.0.0.1:8898/workbench.html>（调试实例），或直接点该实例主界面顶栏「状态」，可实时看到 Run 列表 / 步骤时间线 / 文件改动 / 审批 / 上下文占用 / 事件流，WebSocket 自动刷新 + 断线轮询兜底
+
+## 工作台 Phase 2 / Phase 3（2026-12-17，已同步 Windows 壳与桌宠脚本）
+
+- **审批中心**：顶栏待审批徽章 + 弹窗（待处理/历史/策略记录）；`permissions.json` 只记录不自动回包；审批超时标记 `expired`；审批中心与聊天内联卡共用回包逻辑
+- **系统通知 + 托盘 + 桌宠联动**：任务完成/失败/等待确认发通知（点击回对应会话/审批）；`desktop/app.py` Shell_NotifyIconW 托盘图标/菜单/气泡；待审批时桌宠切 `waiting` 并气泡提示
+- **本次执行时间线**：输入框上方折叠摘要条（状态/步数/工具/改动/token），展开看步骤时间线，可直接跳「本轮改动」
+- **侧栏会话状态**：运行中 / 等待审批 / 出错 / 后台任务徽章，后台任务结束发通知
+- **会话管理**：右键菜单与管理模式支持重命名 / 置顶 / 归档（搜索栏「归档 N」开关）/ 导出 Markdown 或原始 jsonl（写到 `~/.config/pi-desktop/exports/`）
+- **工作区**：顶栏工作区下拉切换项目（重启 pi 到新 cwd，运行中拒绝切换）；右侧「项目」Tab 懒加载文件树、`@` 文件模糊补全、ripgrep 全文搜索（正则/大小写，点击结果定位并高亮行）
+- **上下文预算**：点输入框上下文圆环看预算；手动压缩需二次确认并可选保留重点（除用户显式触发外不新增模型调用）
+- **桌面壳断线自动恢复**：`/api/health` 带 `app:"pi-desktop"` 标记；启动失败自动重试；加载后 watchdog 检测断线 → 页内提示并自动重新拉起 WSL 后端
+- 接口：`GET/POST /api/workbench/permissions`、`GET /api/workbench/brief`、`POST /api/sessions/meta`、`POST /api/sessions/export`、`GET/POST /api/workspace`、`GET /api/workspace/tree|files|search`、`POST /api/compact`
 
 ## 未实现（下一步）
 
-- [ ] 系统托盘（最小化到托盘、托盘菜单）
-- [ ] 桌宠位置/缩放记忆
+- [ ] 桌宠位置/缩放记忆（已有 pet-pos.json，待确认边界情况）
 - [ ] 关闭窗口 = 退出还是收起（现在是退出壳、后端保留）
-- [ ] 会话删除 / 重命名 / 导出
-- [ ] `@` 文件引用、图片附件
-- [ ] Git diff 视图
 - [ ] 桌宠反向联动（点桌宠打开工作台）
 - [ ] 打包成单文件 exe（现在依赖 `D:\python`）
 
@@ -91,12 +152,12 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 
 ## 下载
 
-Windows 免安装版（12MB，解压后双击 `pi-desktop.exe`，不需要 Python）：
+Windows 免安装版（约 50MB，解压后双击 `pi-desktop.exe`，不需要 Python）：
 
-**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v0.5-win64.zip>**
+**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v1.0.0-win64.zip>**
 
 > 需要 WSL2 + Ubuntu 里装好 pi，以及 WebView2 Runtime（Win11 自带）。
-> 桌宠素材已随包提供；想用自己的皮肤放进 `D:\pi-desktop\pet\skins\`。
+> 桌宠素材已随包提供；想用自己的皮肤放进 `D:\pi-project\pi-desktop\pet\skins\`。
 
 ## 跑起来
 
@@ -104,16 +165,18 @@ Windows 免安装版（12MB，解压后双击 `pi-desktop.exe`，不需要 Pytho
 
 ```
 双击 D:\桌面图标\pi-desktop.lnk
-（或直接运行 D:\pi-desktop\release\pi-desktop.exe）
+（或直接运行 D:\pi-project\pi-desktop\app\pi-desktop.exe）
 ```
 
 一次双击的完整链路：
 
 ```
-wscript → pythonw（无控制台）
-  → 探 /api/health
-  → 没起来就 wsl.exe 拉起 node server
-  → 开 WebView2 窗口
+pi-desktop.exe（onedir，无控制台）
+  → 立刻开窗口显示内置 splash（不等后端）
+  → 后台线程：探 8900 → 没起来就 wsl.exe 拉起 node server
+       （STARTF_USESHOWWINDOW + SW_HIDE，任务栏不留终端窗口）
+  → node 先 listen（/api/health 立即可用），pi 在后台继续启动
+  → splash 切到前端；前端先显示「pi 启动中」，就绪后自动补快照
   → 前端 boot 时发现桌宠没跑 → POST /api/pet/start
   → Start-Process -WindowStyle Hidden 拉起 pet.ps1（桌宠，无控制台）
 ```
@@ -125,10 +188,19 @@ wscript → pythonw（无控制台）
 ```bash
 cd /home/gas/pi-project/pi-desktop
 npm start                                   # 只起后端
-/mnt/d/python/python.exe 'D:\pi-desktop\desktop\app.py'   # 单独起壳
+/mnt/d/python/python.exe 'D:\pi-project\pi-desktop\desktop\app.py'   # 单独起壳
 ```
 
-环境变量：`PI_DESK_PORT`、`PI_DESK_DISTRO`、`PI_DESK_WSL_DIR`、`PI_DESK_ICON`、`PI_DESK_DEBUG`（开 WebView2 DevTools）。
+**日常调试直接双击 `D:\pi-project\pi-desktop\调试启动.cmd`**，它每次都会：
+
+1. 调 `scripts/debug-win.sh` 把 WSL 的 `desktop/app.py` 同步到 `D:\pi-project\pi-desktop`（WSL 是源码，Windows 只跑壳）
+2. 杀掉 8898 上的旧后端（旧代码/旧 cwd 会让人误判「改了没生效」）
+3. 用独立配置起壳：端口 `8898`、互斥量 `Local\pi-desktop-debug`、日志 `%APPDATA%\pi-desktop-debug\app.log`，**不影响 8900 上日常用的那份**
+4. `PI_DESK_DEBUG=1` 打开 DevTools（窗口里右键 → 检查）
+
+> 前端/后端代码都在 WSL 的同一份目录里，壳只是跳板：改 `web/` 刷新窗口即可（服务端已加 `Cache-Control: no-store`），改 `server/` 重跑一次调试脚本就会重启后端。
+
+环境变量：`PI_DESK_PORT`、`PI_DESK_DISTRO`、`PI_DESK_WSL_DIR`、`PI_DESK_ICON`、`PI_DESK_APPDIR`、`PI_DESK_MUTEX`（测试多实例用）、`PI_DESK_DEBUG`（开 WebView2 DevTools）。
 
 > 后端在 WSL 里常驻；关窗口不会停它。WSL 重启后壳会重新拉起。
 
@@ -138,16 +210,25 @@ npm start                                   # 只起后端
 
 ```bash
 # 在 Windows 上（PyInstaller 已装）
-cd D:\pi-desktop
-D:\python\python.exe -m PyInstaller --noconfirm --onefile --windowed \
-  --icon="D:\pi-pet\pet.ico" \
-  --add-data "D:\python\Lib\site-packages\webview\lib;webview\lib" \
-  --name pi-desktop --distpath "D:\pi-desktop\dist" --workpath "D:\pi-desktop\build" \
-  desktop\app.py
+cd D:\pi-project\pi-desktop
+D:\python\python.exe -m PyInstaller --noconfirm --distpath "D:\pi-project\pi-desktop\dist-app" --workpath "D:\pi-project\pi-desktop\build-app" pi-desktop.spec
+
+# 部署到本地运行目录（桌面快捷方式指向这里）
+robocopy D:\pi-project\pi-desktop\dist-app\pi-desktop D:\pi-project\pi-desktop\app /MIR
 ```
 
-产物：`dist\pi-desktop.exe`（约 12MB，自带 Python 运行时，不需要 `D:\python`）。
-发布包：`release\pi-desktop.exe` + `启动说明.txt`，压缩为 `pi-desktop-v0.3-win64.zip`。
+产物：`dist-app\pi-desktop\pi-desktop.exe` + `_internal\`（约 23MB）。
+`pi-desktop.spec` 里的图标按 `SPECPATH\pet\pet.ico` 找，webview 的 lib 按当前 Python 的 `sys.prefix` 找，换机器也能构建。
+
+单文件发布版（需要发给别人时）仍可用 onefile：
+
+```bash
+d:\python\python.exe -m PyInstaller --noconfirm --onefile --windowed ^
+  --icon="D:\pi-project\pi-desktop\pet\pet.ico" ^
+  --add-data "D:\python\Lib\site-packages\webview\lib;webview\lib" ^
+  --name pi-desktop --distpath "D:\pi-project\pi-desktop\dist" --workpath "D:\pi-project\pi-desktop\build" ^
+  desktop\app.py
+```
 
 ## 目录
 
@@ -164,13 +245,21 @@ pi-desktop/                 # WSL 源码
 │  └─ app.js        # 流式渲染、Markdown、工具卡、审批卡
 ├─ desktop/
 │  └─ app.py        # Windows 原生壳（pywebview + WebView2）
+├─ extensions/
+│  ├─ pi-desktop/  # pi 扩展（/desktop 打开桌面工作台）
+│  └─ pi-pet/      # pi 扩展（写桌宠状态 state.json）
 └─ scripts/
-   ├─ start.sh      # 启后端
-   └─ shot.sh       # 无头 Edge 截图（调 UI 用）
+   ├─ start.sh          # 启后端
+   ├─ debug-win.sh      # 调试前置：同步壳 + 清 8898 旧后端
+   ├─ install-extension.sh  # 安装 pi-desktop + pi-pet 扩展
+   └─ shot.sh           # 无头 Edge 截图（调 UI 用）
 
-D:\pi-desktop\              # Windows 侧部署
-├─ 启动 pi-desktop.cmd
+D:\pi-project\pi-desktop\              # Windows 侧部署
+├─ app\pi-desktop.exe     # onedir 本地运行版（桌面快捷方式指向这里）
+├─ app\_internal\         # onedir 运行时（不要删）
+├─ release\pi-desktop.exe # v0.5 单文件发布版（留作回退）
 ├─ desktop\app.py
+├─ pet\                   # 桌宠脚本 + 皮肤
 └─ 预览\*.png
 ```
 
@@ -193,6 +282,12 @@ D:\pi-desktop\              # Windows 侧部署
 13. **`CopyFromScreen` 截不到 WebView2**：硬件合成层用 GDI 截屏是全黑。自测要截真实窗口时用 `PrintWindow(hwnd, hdc, 2)`（PW_RENDERFULLCONTENT）。
 14. **`WM_SETICON` 不能在 `shown` 回调里同步调用**：`SendMessage` 会阻塞 WebView2 初始化，表现为窗口白屏、前端一个请求都不发。改成延迟 1.5 秒在线程里设置。
 15. **流式渲染不能每个 delta 都重建 DOM**：改为 rAF 合并 + 工具卡只插入不重建 + 历史消息用 DocumentFragment 批量插入。
+16. **Win11 的 `DETACHED_PROCESS | CREATE_NO_WINDOW` 挡不住 WSL 终端窗口**：`wsl.exe` 会再起一个子进程 + conhost，默认终端是 Windows Terminal 时任务栏就多一个窗口。要给 `Popen` 加 `STARTUPINFO`（`STARTF_USESHOWWINDOW` + `SW_HIDE`），实测不再出现。
+17. **不能等 `/api/health` 才开窗口**：WSL 冷启动 5–8 秒，用户看到的是长时间无响应。改成先开 splash，后端在后台线程里拉。
+18. **`server.listen()` 不能写在 `await pi.start()` 后面**：pi 加载扩展/模型要 1–3 秒，会把 health 一起拖慢。先 listen，pi 在后台启动；快照在 `pi.alive` 之前不碰 RPC 命令（否则会等 30 秒超时）。
+19. **onefile 每次启动都要解压**：12MB 的 exe 解到 temp 要 1–3 秒，换成 onedir。
+20. **`snapshot()` 里同步查桌宠进程会拖慢首屏**：`isPetRunning` 走 PowerShell CIM 冷启动 2–5 秒，改为返回缓存（`null` 表示还没查），前端 `/api/pet/state` 再补。
+21. **PyInstaller 的 job 对象可能连带杀掉 wsl.exe**：加 `CREATE_BREAKAWAY_FROM_JOB`，失败再退回。这样关窗口后后端仍常驻，下次启动直接复用。
 
 ---
 
@@ -200,10 +295,10 @@ D:\pi-desktop\              # Windows 侧部署
 
 桌宠已并入本项目的 `pet/` 目录（原 `D:\pi-pet`），仍然是独立的 PowerShell 进程：
 
-- 脚本：`D:\pi-desktop\pet\pet.ps1`（PowerShell + WinForms，未改动）
-- 素材：`D:\pi-desktop\pet\skins\`（8 套）
+- 脚本：`D:\pi-project\pi-desktop\pet\pet.ps1`（PowerShell + WinForms，未改动）
+- 素材：`D:\pi-project\pi-desktop\pet\skins\`（8 套）
 - 扩展：`~/.pi/agent/extensions/pi-pet`（写 `state.json`）
-- 状态：`D:\pi-desktop\pet\state.json` / `skins.json` / `quit.flag`
+- 状态：`D:\pi-project\pi-desktop\pet\state.json` / `skins.json` / `quit.flag`
 
 **为什么不用 WebView 渲染桌宠**：试过 Win32 分层窗口方案，能透明，但会丢掉注视/拖拽挣扎/气泡抖动，缩放后边缘还会发虚。原版 pet.ps1 的透明窗口 + 逐像素 alpha 已经是最优解，所以保留。
 
