@@ -1,6 +1,6 @@
 {
   "name": "pi-desktop",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "pi 的桌面工作台：会话列表 + 聊天为主，附桌宠控制",

@@ -20,6 +20,7 @@ import * as titles from "./titles.js";
 import { WorkbenchState } from "./workbench.js";
 import * as approvals from "./approvals.js";
 import * as workspace from "./workspace.js";
+import * as editor from "./editor.js";
 import * as sessionmeta from "./sessionmeta.js";
 import * as exporter from "./exporter.js";
 import { homedir } from "node:os";
@@ -762,6 +763,11 @@ app.post("/api/workbench/debug/reset", (_req, res) => {
 });
 
 // ---------- 工作区（项目切换 / 文件树 / @ 文件索引 / 全文搜索） ----------
+function isBusy() {
+  const curRun = wb.state.runs.find((r) => r.id === wb.state.currentRunId);
+  return !!((pi.alive && lastState?.isStreaming) || (curRun && ["running", "waiting", "retrying"].includes(curRun.status)));
+}
+
 app.get("/api/workspace", (_req, res) => {
   const sessions = listSessions();
   const counts = new Map();
@@ -793,7 +799,21 @@ app.get("/api/workspace", (_req, res) => {
   const byCwd = [...counts.entries()].sort((a, b) => b[1].updatedAt - a[1].updatedAt);
   for (const [p] of byCwd) add(p);
   roots.sort((a, b) => (Number(b.active) - Number(a.active)) || (b.updatedAt - a.updatedAt));
-  res.json({ root: CWD, cwd: CWD, projects: roots.slice(0, 30) });
+  res.json({
+    root: CWD,
+    cwd: CWD,
+    projects: roots.slice(0, 30),
+    branch: workspace.currentBranch(CWD),
+    busy: isBusy(),
+  });
+});
+
+app.get("/api/workspace/browse", (req, res) => {
+  try {
+    res.json(workspace.browseDirs(String(req.query.path || "")));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 app.post("/api/workspace", async (req, res) => {
@@ -812,9 +832,7 @@ app.post("/api/workspace", async (req, res) => {
       return res.status(400).json({ error: "只能切换到主目录 / 挂载盘 / 已打开过的项目目录" });
     }
 
-    const curRun = wb.state.runs.find((r) => r.id === wb.state.currentRunId);
-    const busy = (pi.alive && lastState?.isStreaming) || (curRun && ["running", "waiting", "retrying"].includes(curRun.status));
-    if (busy) return res.status(409).json({ error: "当前有任务在运行，先中止或等它结束再切换工作区" });
+    if (isBusy()) return res.status(409).json({ error: "当前有任务在运行，先中止或等它结束再切换工作区" });
 
     await restartPi(root);
     workspace.rememberRoot(root);
@@ -828,7 +846,8 @@ app.post("/api/workspace", async (req, res) => {
 
 app.get("/api/workspace/tree", (req, res) => {
   try {
-    res.json(workspace.listTree(CWD, String(req.query.path || "")));
+    const hidden = req.query.hidden === "1" || req.query.hidden === "true";
+    res.json(workspace.listTree(CWD, String(req.query.path || ""), { hidden }));
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
@@ -836,7 +855,8 @@ app.get("/api/workspace/tree", (req, res) => {
 
 app.get("/api/workspace/files", async (req, res) => {
   try {
-    res.json(await workspace.searchFiles(CWD, String(req.query.q || ""), Math.min(50, Number(req.query.limit) || 20)));
+    const hidden = req.query.hidden === "1" || req.query.hidden === "true";
+    res.json(await workspace.searchFiles(CWD, String(req.query.q || ""), Math.min(50, Number(req.query.limit) || 20), { hidden }));
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
@@ -849,6 +869,7 @@ app.get("/api/workspace/search", async (req, res) => {
       regex: req.query.regex === "1" || req.query.regex === "true",
       caseSensitive: req.query.case === "1" || req.query.case === "true",
       limit: Math.min(200, Number(req.query.limit) || 80),
+      hidden: req.query.hidden === "1" || req.query.hidden === "true",
     });
     wb.noteControl("workspace_search", { query: String(req.query.q || "").slice(0, 80) }, { ok: true, note: `${out.results.length} hits` });
     res.json(out);
@@ -1035,11 +1056,87 @@ app.post("/api/themes/open", (_req, res) => {
   } catch (e) { res.json({ ok: false, path: dir, error: e.message }); }
 });
 
+// ---------- 工作区写操作（新建 / 重命名 / 删除进回收站 / 恢复） ----------
+const sendWriteError = (res, e) => {
+  const status = e?.status || 400;
+  const payload = { error: e?.message || String(e) };
+  if (e?.conflict) payload.conflict = e.conflict;
+  res.status(status).json(payload);
+};
+const guardBusy = (res) => {
+  if (!isBusy()) return false;
+  res.status(409).json({ error: "当前有任务在运行，暂不能修改文件" });
+  return true;
+};
+
+app.post("/api/workspace/file/new", (req, res) => {
+  if (guardBusy(res)) return;
+  try {
+    const r = editor.createPath(CWD, String(req.body?.path || ""), { dir: !!req.body?.dir, content: req.body?.content || "" });
+    workspace.resetCaches();
+    res.json(r);
+  } catch (e) { sendWriteError(res, e); }
+});
+
+app.post("/api/workspace/file/rename", (req, res) => {
+  if (guardBusy(res)) return;
+  try {
+    const r = editor.renamePath(CWD, String(req.body?.path || ""), String(req.body?.name || ""));
+    workspace.resetCaches();
+    res.json(r);
+  } catch (e) { sendWriteError(res, e); }
+});
+
+app.post("/api/workspace/file/delete", (req, res) => {
+  if (guardBusy(res)) return;
+  try {
+    const r = editor.deletePath(CWD, String(req.body?.path || ""));
+    workspace.resetCaches();
+    res.json(r);
+  } catch (e) { sendWriteError(res, e); }
+});
+
+app.post("/api/workspace/trash/restore", (req, res) => {
+  try {
+    const r = editor.restoreTrash(String(req.body?.id || ""));
+    workspace.resetCaches();
+    res.json(r);
+  } catch (e) { sendWriteError(res, e); }
+});
+
 // ---------- 文件面板 ----------
 app.get("/api/file", (req, res) => {
   try {
     const r = files.readForPanel(CWD, String(req.query.path || ""));
     res.json(r);
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 保存文件：只允许当前工作区内；带冲突检测与原子写
+app.put("/api/file", (req, res) => {
+  if (guardBusy(res)) return;
+  try {
+    const r = editor.saveFile(CWD, String(req.body?.path || ""), {
+      content: req.body?.content,
+      expectedHash: req.body?.expectedHash,
+      expectedMtimeMs: req.body?.expectedMtimeMs,
+      force: !!req.body?.force,
+    });
+    workspace.resetCaches();
+    res.json(r);
+  } catch (e) { sendWriteError(res, e); }
+});
+
+// 用系统默认应用打开文件（二进制 / 超大文件时用）
+app.post("/api/open-file", (req, res) => {
+  try {
+    const abs = files.resolveSafe(CWD, String(req.body?.path || ""));
+    const distro = process.env.WSL_DISTRO_NAME || "Ubuntu";
+    const winPath = `\\\\wsl.localhost\\${distro}${abs.replace(/\//g, "\\")}`;
+    const child = spawn("explorer.exe", [winPath], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    res.json({ ok: true, path: abs });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 

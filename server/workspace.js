@@ -2,7 +2,7 @@
  * 工作区本地能力：项目根校验、文件树、文件索引、全文搜索（ripgrep）。
  * 全部只读，不调用模型。
  */
-import { existsSync, readdirSync, statSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync, readFileSync, writeFileSync, mkdirSync, lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { spawn } from "node:child_process";
@@ -66,7 +66,7 @@ export function resolveInside(root, rel = "") {
  * 列一层目录（文件树懒加载）。
  * 返回 { path: rel, abs, entries: [{ name, path: rel, dir, size }] }
  */
-export function listTree(root, rel = "", { maxEntries = 400 } = {}) {
+export function listTree(root, rel = "", { maxEntries = 400, hidden = false } = {}) {
   const base = resolve(root);
   const abs = resolveInside(base, rel);
   let st;
@@ -82,8 +82,16 @@ export function listTree(root, rel = "", { maxEntries = 400 } = {}) {
   }
   const entries = [];
   for (const d of items) {
-    if (d.name.startsWith(".") && d.name !== ".github") continue;
+    if (d.name === ".git") continue;
+    if (d.name.startsWith(".") && !hidden) continue;
     if (d.isDirectory() && SKIP_DIRS.has(d.name)) continue;
+    if (d.isSymbolicLink()) {
+      try {
+        const real = join(abs, d.name);
+        const s = statSync(real);
+        if (s.isDirectory() && SKIP_DIRS.has(d.name)) continue;
+      } catch {}
+    }
     const childAbs = join(abs, d.name);
     let dir = d.isDirectory();
     let size = 0;
@@ -104,7 +112,7 @@ export function listTree(root, rel = "", { maxEntries = 400 } = {}) {
   };
 }
 
-function walkFiles(root, { limit = 6000 } = {}) {
+function walkFiles(root, { limit = 6000, hidden = false } = {}) {
   const out = [];
   const stack = [root];
   while (stack.length && out.length < limit) {
@@ -113,7 +121,8 @@ function walkFiles(root, { limit = 6000 } = {}) {
     try { items = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const d of items) {
       if (out.length >= limit) break;
-      if (d.name.startsWith(".") && d.name !== ".github") continue;
+      if (d.name === ".git") continue;
+      if (d.name.startsWith(".") && !hidden) continue;
       if (d.isDirectory()) {
         if (SKIP_DIRS.has(d.name)) continue;
         stack.push(join(dir, d.name));
@@ -180,15 +189,17 @@ function runCmd(bin, args, { cwd, timeoutMs = 6000, maxBytes = 4 * 1024 * 1024 }
 const fileListCache = new Map();
 
 /** 列出工作区文件（优先 rg --files，找不到 rg 时退化为目录遍历） */
-export async function listWorkspaceFiles(root, { force = false } = {}) {
+export async function listWorkspaceFiles(root, { force = false, hidden = false } = {}) {
   const base = resolve(root);
-  const hit = fileListCache.get(base);
+  const cacheKey = `${base}::${hidden ? 1 : 0}`;
+  const hit = fileListCache.get(cacheKey);
   if (!force && hit && Date.now() - hit.at < 6000) return hit.files;
   let files = null;
   const args = [
     "--files",
-    "--hidden",
+    ...(hidden ? ["--hidden"] : []),
     "--glob", "!.git",
+    "--glob", "!.git/**",
     "--glob", "!node_modules",
     "--glob", "!.venv",
     "--glob", "!venv",
@@ -202,10 +213,10 @@ export async function listWorkspaceFiles(root, { force = false } = {}) {
     files = String(r.stdout || "").split("\n").filter(Boolean).map((s) => s.replace(/\\/g, "/"));
   }
   if (!files || (files.length === 0 && r.error)) {
-    files = walkFiles(base).map((f) => f.replace(/\\/g, "/"));
+    files = walkFiles(base, { hidden }).map((f) => f.replace(/\\/g, "/"));
   }
   files.sort((a, b) => a.localeCompare(b, "zh-CN"));
-  fileListCache.set(base, { files, at: Date.now() });
+  fileListCache.set(cacheKey, { files, at: Date.now() });
   return files;
 }
 
@@ -239,13 +250,13 @@ export function matchFiles(files, query, limit = 20) {
   return scored.slice(0, limit).map((s) => s.f);
 }
 
-export async function searchFiles(root, query, limit = 20) {
-  const files = await listWorkspaceFiles(root);
+export async function searchFiles(root, query, limit = 20, { hidden = false } = {}) {
+  const files = await listWorkspaceFiles(root, { hidden });
   return { root: resolve(root), files: matchFiles(files, query, limit), total: files.length };
 }
 
 /** 全文搜索：`rg --json`，返回 { results: [{ path, line, text }], truncated } */
-export async function searchContent(root, { query, regex = false, caseSensitive = false, limit = 80 } = {}) {
+export async function searchContent(root, { query, regex = false, caseSensitive = false, limit = 80, hidden = false } = {}) {
   const base = resolve(root);
   const q = String(query ?? "");
   if (!q.trim()) throw new Error("搜索词为空");
@@ -257,8 +268,11 @@ export async function searchContent(root, { query, regex = false, caseSensitive 
     "--color", "never",
     "--max-columns", "320",
     "--max-columns-preview",
+    ...(hidden ? ["--hidden"] : []),
     "--glob", "!.git",
+    "--glob", "!.git/**",
     "--glob", "!node_modules",
+    "--glob", "!node_modules/**",
     "--glob", "!.venv",
     "--glob", "!venv",
     "--glob", "!__pycache__",
@@ -292,4 +306,72 @@ export async function searchContent(root, { query, regex = false, caseSensitive 
 /** 测试/内部用：清掉文件列表缓存 */
 export function resetCaches() {
   fileListCache.clear();
+}
+
+/** 目录浏览器：列出一个目录下的子目录（给工作区选择器用） */
+export function browseDirs(input) {
+  let raw = String(input ?? "").trim();
+  if (!raw) raw = homedir();
+  else if (raw === "~") raw = homedir();
+  else if (raw.startsWith("~/")) raw = join(homedir(), raw.slice(2));
+  const target = normalizeTargetPath(raw);
+  let abs = resolve(target || homedir());
+  let st;
+  try { st = statSync(abs); } catch (e) {
+    if (e?.code === "ENOENT") throw new Error(`目录不存在：${abs}`);
+    if (e?.code === "EACCES" || e?.code === "EPERM") throw new Error("没有权限读取该目录");
+    throw e;
+  }
+  if (!st.isDirectory()) abs = dirname(abs);
+  let items = [];
+  try { items = readdirSync(abs, { withFileTypes: true }); } catch (e) {
+    if (e?.code === "EACCES" || e?.code === "EPERM") throw new Error("没有权限读取该目录");
+    throw e;
+  }
+  const dirs = [];
+  for (const d of items) {
+    if (d.name === ".git") continue;
+    let isDir = d.isDirectory();
+    if (!isDir && (d.isSymbolicLink() || !d.isFile())) {
+      try { isDir = statSync(join(abs, d.name)).isDirectory(); } catch {}
+    }
+    if (isDir) dirs.push({ name: d.name, path: join(abs, d.name) });
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  const shortcuts = [];
+  const addShortcut = (name, p) => { if (p && existsSync(p)) shortcuts.push({ name, path: p }); };
+  addShortcut("主目录", homedir());
+  addShortcut("pi-project", join(homedir(), "pi-project"));
+  addShortcut("C 盘", "/mnt/c");
+  addShortcut("D 盘", "/mnt/d");
+  const parent = dirname(abs);
+  return {
+    path: abs,
+    parent: parent === abs ? null : parent,
+    dirs: dirs.slice(0, 500),
+    shortcuts,
+    home: homedir(),
+  };
+}
+
+/** 读取当前 git 分支（非仓库返回空字符串） */
+export function currentBranch(root) {
+  try {
+    let gitDir = join(resolve(root), ".git");
+    if (!existsSync(gitDir)) return "";
+    const st = lstatSync(gitDir);
+    if (st.isFile()) {
+      const s = readFileSync(gitDir, "utf8").trim();
+      const m = /^gitdir:\s*(.+)$/.exec(s);
+      if (!m) return "";
+      gitDir = isAbsolute(m[1]) ? m[1] : resolve(root, m[1]);
+    }
+    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+    const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    if (ref) return ref[1];
+    if (/^[0-9a-f]{7,40}$/i.test(head)) return head.slice(0, 7);
+    return "";
+  } catch {
+    return "";
+  }
 }
