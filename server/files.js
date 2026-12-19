@@ -3,8 +3,11 @@
  * 安全约束：解析后的真实路径必须落在允许的根目录内（cwd 或 ~/.pi）。
  */
 import { readFileSync, statSync, readdirSync } from "node:fs";
-import { resolve, relative, isAbsolute, join, basename, extname } from "node:path";
+import { resolve, relative, isAbsolute, join, basename, extname, dirname } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+
+const hashOf = (buf) => createHash("sha256").update(buf).digest("hex");
 
 const MAX_BYTES = 1.5 * 1024 * 1024; // 1.5MB 以上不往面板塞
 
@@ -74,26 +77,41 @@ export function readForPanel(cwd, p) {
       .map((d) => ({ name: d.name, dir: d.isDirectory() }))
       .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name, "zh-CN") : a.dir ? -1 : 1))
       .slice(0, 300);
-    return { path: abs, name: basename(abs) || abs, dir: true, entries };
+    return { path: abs, name: basename(abs) || abs, dir: true, mtimeMs: st.mtimeMs, entries };
   }
   const ext = extname(abs).toLowerCase();
   const kind = IMAGE_EXT.has(ext) ? "image" : "text";
   if (st.size > MAX_BYTES) {
-    return { path: abs, name: basename(abs), size: st.size, tooLarge: true, kind };
+    return { path: abs, name: basename(abs), size: st.size, tooLarge: true, kind, ext, mtimeMs: st.mtimeMs, dirName: dirname(abs) };
   }
   if (kind === "image") {
-    return { path: abs, name: basename(abs), size: st.size, kind, asset: `/api/asset/file?path=${encodeURIComponent(abs)}` };
+    return { path: abs, name: basename(abs), size: st.size, kind, ext, mtimeMs: st.mtimeMs, asset: `/api/asset/file?path=${encodeURIComponent(abs)}` };
   }
   const buf = readFileSync(abs);
   // 二进制探测：前 8KB 有 NUL 就当二进制
   const probe = buf.subarray(0, 8192);
   const binary = probe.includes(0);
+  if (binary) {
+    return { path: abs, name: basename(abs), size: st.size, kind: "binary", ext, mtimeMs: st.mtimeMs, hash: hashOf(buf), text: "" };
+  }
+  const bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+  let text = buf.toString("utf8");
+  if (bom && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const norm = text.replace(/\r\n?/g, "\n");
   return {
     path: abs,
     name: basename(abs),
     size: st.size,
-    kind: binary ? "binary" : "text",
-    text: binary ? "" : buf.toString("utf8"),
+    kind: "text",
+    ext,
+    mtimeMs: st.mtimeMs,
+    hash: hashOf(buf),
+    lines: norm.split("\n").length,
+    eol,
+    bom,
+    text: norm,
+    editable: true,
   };
 }
 

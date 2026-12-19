@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -38,10 +38,18 @@
           <span class="knob"></span>
         </span>
       </button>
-      <button id="openSettings" class="foot-row plain" title="设置" aria-label="设置">
-        <span class="foot-ico"><span class="ico ico-settings" aria-hidden="true"></span></span>
-        <span class="foot-name">设置</span>
-      </button>
+      <div class="foot-actions">
+        <button id="openSettings" class="foot-row plain" title="设置" aria-label="设置">
+          <span class="foot-ico"><span class="ico ico-settings" aria-hidden="true"></span></span>
+          <span class="foot-name">设置</span>
+        </button>
+        <button id="themeToggle" class="theme-switch" role="switch" aria-checked="true" title="切换深浅色（当前：浅色）" aria-label="切换深浅色主题">
+          <span class="theme-switch-knob">
+            <span class="ico theme-switch-ico ico-sun ts-sun" aria-hidden="true"></span>
+            <span class="ico theme-switch-ico ico-moon ts-moon" aria-hidden="true"></span>
+          </span>
+        </button>
+      </div>
     </div>
   </aside>
 
@@ -57,19 +65,12 @@
         </button>
         <div class="ws-menu" id="wsMenu" hidden></div>
       </div>
+      <button id="wsBackBtn" class="icon-btn ghost ws-hist-btn" title="上一个工作区" aria-label="返回上一个工作区" disabled><span class="ico sm ico-arrow-left" aria-hidden="true"></span></button>
+      <button id="wsForwardBtn" class="icon-btn ghost ws-hist-btn" title="下一个工作区" aria-label="前进到下一个工作区" disabled><span class="ico sm ico-arrow-right" aria-hidden="true"></span></button>
       <div class="controls">
         <button id="approvalBtn" class="top-pill warn" title="审批中心：待确认的扩展请求" hidden><span class="ico sm ico-alert" aria-hidden="true"></span><span>待确认</span> <b id="approvalBadge">0</b></button>
         <span class="conn" id="conn" role="status" aria-live="polite"><i></i><span class="sr-only">连接状态</span></span>
-        <div class="top-menu-wrap">
-          <button id="moreBtn" class="icon-btn ghost" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false"><span class="ico ico-more" aria-hidden="true"></span></button>
-          <div class="top-menu" id="topMenu" hidden role="menu">
-            <button id="changesBtn" class="top-menu-item" role="menuitem"><span class="ico sm ico-files" aria-hidden="true"></span><span>本轮改动</span><span class="pill-count" id="changesBadge" hidden></span></button>
-            <button id="workspaceMenuBtn" class="top-menu-item" role="menuitem"><span class="ico sm ico-panel" aria-hidden="true"></span><span>工作区面板</span></button>
-            <button id="themeBtn" class="top-menu-item" role="menuitem"><span class="ico sm ico-sun" aria-hidden="true"></span><span>切换深浅色</span></button>
-            <div class="top-menu-sep"></div>
-            <a href="/workbench.html" class="top-menu-item" role="menuitem" target="_blank" rel="noopener"><span class="ico sm ico-activity" aria-hidden="true"></span><span>状态调试页</span></a>
-          </div>
-        </div>
+        <button id="workspaceOpenBtn" class="top-pill top-ws-btn" title="打开工作区面板" aria-label="打开工作区面板"><span class="ico sm ico-panel" aria-hidden="true"></span><span>工作区</span></button>
       </div>
     </header>
 
@@ -194,10 +195,24 @@
         <span class="fp-title" id="fpTitle">文件</span>
         <span class="fp-meta" id="fpMeta"></span>
       </div>
+      <div class="fp-filebar" id="fpActions" hidden></div>
     </header>
+    <div class="fp-notice-bar" id="fpNotice" hidden>
+      <span class="ico sm ico-file" aria-hidden="true"></span>
+      <span class="fp-notice-text" id="fpNoticeText"></span>
+      <button class="btn ghost" id="fpNoticeView" type="button">查看</button>
+      <button class="icon-btn ghost" id="fpNoticeClose" type="button" title="关闭提示" aria-label="关闭提示"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+    </div>
     <div class="fp-body" id="fpBody"></div>
     <div class="fp-body hidden" id="fpChangesBody"></div>
     <div class="fp-body hidden" id="fpWorkspaceBody">
+      <div class="ws-toolbar" id="wsToolbar">
+        <button class="ws-tool" id="wsNewFile" title="新建文件" aria-label="新建文件"><span class="ico sm ico-file" aria-hidden="true"></span></button>
+        <button class="ws-tool" id="wsNewDir" title="新建文件夹" aria-label="新建文件夹"><span class="ico sm ico-folder" aria-hidden="true"></span></button>
+        <button class="ws-tool" id="wsTreeRefresh" title="刷新" aria-label="刷新"><span class="ico sm ico-refresh" aria-hidden="true"></span></button>
+        <button class="ws-tool" id="wsCollapseAll" title="折叠全部">折叠</button>
+        <label class="ws-hidden-toggle" title="显示隐藏文件"><input type="checkbox" id="wsShowHidden"><span>隐藏文件</span></label>
+      </div>
       <div class="ws-searchbar">
         <input id="wsSearch" type="search" placeholder="在工作区全文搜索（rg）" autocomplete="off">
         <button id="wsSearchBtn" class="btn ghost">搜索</button>
@@ -205,7 +220,7 @@
       <div class="ws-search-opts">
         <label class="check"><input type="checkbox" id="wsRegex"> 正则</label>
         <label class="check"><input type="checkbox" id="wsCase"> 区分大小写</label>
-        <button class="btn ghost" id="wsTreeRefresh" title="刷新文件树">刷新</button>
+        <button class="btn ghost" id="wsQuickOpen" title="快速打开文件 (Ctrl+P)">快速打开</button>
       </div>
       <div class="ws-results" id="wsResults" hidden></div>
       <div class="ws-tree" id="wsTree"></div>
@@ -234,204 +249,230 @@
   <div class="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <nav class="settings-nav">
       <div class="settings-head" id="settingsTitle">设置</div>
-      <button class="snav active" data-tab="appearance">外观</button>
-      <button class="snav" data-tab="chat">聊天</button>
-      <button class="snav" data-tab="pet">桌宠</button>
-      <button class="snav" data-tab="model">模型</button>
-      <button class="snav" data-tab="resources">资源</button>
-      <button class="snav" data-tab="about">关于</button>
+      <button class="snav active" data-tab="appearance"><span class="ico ico-palette" aria-hidden="true"></span><span>外观</span></button>
+      <button class="snav" data-tab="chat"><span class="ico ico-message" aria-hidden="true"></span><span>聊天</span></button>
+      <button class="snav" data-tab="pet"><span class="ico ico-cat" aria-hidden="true"></span><span>桌宠</span></button>
+      <button class="snav" data-tab="model"><span class="ico ico-microchip" aria-hidden="true"></span><span>模型</span></button>
+      <button class="snav" data-tab="resources"><span class="ico ico-puzzle" aria-hidden="true"></span><span>资源</span></button>
+      <button class="snav" data-tab="about"><span class="ico ico-info" aria-hidden="true"></span><span>关于</span></button>
+      <div class="settings-ver">v1.1.0 测试版</div>
     </nav>
 
     <div class="settings-main">
-    <div class="settings-body" id="settingsBody">
-      <!-- 外观 -->
-      <section class="stab" data-tab="appearance">
-        <h2>外观</h2>
-        <div class="field">
-          <label>主题</label>
-          <div class="theme-row">
-            <div class="seg" id="themeSeg">
-              <button data-v="dark">深色</button>
-              <button data-v="light">浅色</button>
+      <div class="settings-body" id="settingsBody">
+        <!-- 外观 -->
+        <section class="stab" data-tab="appearance">
+          <h2>外观</h2>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-label">主题</div>
+              <div class="set-ctrl">
+                <div class="seg" id="themeSeg">
+                  <button data-v="dark">深色</button>
+                  <button data-v="light">浅色</button>
+                </div>
+                <button class="btn theme-new" id="themeNew" title="用自己选的头像和背景做一套主题">＋ 自定义主题</button>
+              </div>
             </div>
-            <button class="btn theme-new" id="themeNew" title="用自己选的头像和背景做一套主题">＋ 自定义主题</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>个性化主题 <span class="count" id="themeCount"></span></label>
-          <div class="theme-pick-row">
-            <div class="theme-select" id="themeSelect">
-              <button class="ts-trigger" id="tsTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
-                <span class="ts-name" id="tsName">默认配色</span>
-                <span class="ts-right" id="tsRight"></span>
-                <span class="ts-caret" aria-hidden="true"></span>
-              </button>
-              <div class="ts-menu" id="tsMenu" role="listbox" hidden></div>
+            <div class="set-row">
+              <div class="set-label">个性化主题 <span class="count" id="themeCount"></span></div>
+              <div class="set-ctrl theme-pick-row">
+                <div class="theme-select" id="themeSelect">
+                  <button class="ts-trigger" id="tsTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="ts-name" id="tsName">默认配色</span>
+                    <span class="ts-right" id="tsRight"></span>
+                    <span class="ts-caret" aria-hidden="true"></span>
+                  </button>
+                  <div class="ts-menu" id="tsMenu" role="listbox" hidden></div>
+                </div>
+                <button class="btn ghost" id="themeRename" title="重命名当前主题">重命名</button>
+                <button class="btn ghost" id="themeDelete" title="删除当前主题">删除</button>
+              </div>
             </div>
-            <button class="btn ghost" id="themeRename" title="重命名当前主题">重命名</button>
-            <button class="btn ghost" id="themeDelete" title="删除当前主题">删除</button>
-          </div>
-          <div class="row">
-            <button class="btn ghost" id="themeOpenDir">打开素材文件夹</button>
-            <span class="muted" id="themeDirHint">导入的图都会存一份副本</span>
-          </div>
-          <p class="note">一套主题 = pi 头像 + 我的头像 + 背景图，配色由背景主色自动推导（深浅色各一套）。素材副本按 <span class="mono">pi-avatar-xx / me-avatar-xx / bg-xx</span> 存在 <span class="mono">~/.config/pi-desktop/themes/</span>。</p>
-        </div>
-        <div class="field">
-          <label>字号 <output id="fontSizeOut">16</output>px</label>
-          <input type="range" id="fontSize" min="12" max="22" step="1">
-        </div>
-        <div class="field">
-          <label>聊天字体</label>
-          <div class="seg" id="fontSeg">
-            <button data-v="sans">默认</button>
-            <button data-v="mono">Consolas 等宽</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>我的气泡颜色</label>
-          <div class="bubble-row">
-            <button class="bubble-swatch active" data-v="gray" title="灰"><i></i></button>
-            <button class="bubble-swatch" data-v="blue" title="蓝"><i></i></button>
-            <button class="bubble-swatch" data-v="teal" title="青"><i></i></button>
-            <button class="bubble-swatch" data-v="violet" title="紫"><i></i></button>
-            <button class="bubble-swatch" data-v="green" title="绿"><i></i></button>
-            <button class="bubble-swatch" data-v="amber" title="琥珀"><i></i></button>
-          </div>
-        </div>
-        <div class="field">
-          <label>消息密度</label>
-          <div class="seg" id="densitySeg">
-            <button data-v="compact">紧凑</button>
-            <button data-v="normal">标准</button>
-            <button data-v="relaxed">宽松</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 聊天 -->
-      <section class="stab" data-tab="chat" hidden>
-        <h2>聊天</h2>
-        <div class="field">
-          <label class="check"><input type="checkbox" id="showThinking"> 显示思考过程</label>
-          <label class="check"><input type="checkbox" id="showTools"> 显示工具调用卡片</label>
-        </div>
-        <p class="note">头像和背景图已经不在这里单独设了 —— 在「外观 - 个性化主题」里整套定义（一套主题自带 pi 头像 + 我的头像 + 背景图 + 配色），风格才统一。</p>
-      </section>
-
-      <!-- 桌宠 -->
-      <section class="stab" data-tab="pet" hidden>
-        <h2>桌宠</h2>
-        <div class="field">
-          <label>状态</label>
-          <div class="row">
-            <span class="dot" id="petDot2"></span>
-            <span id="petStateText2" class="muted">—</span>
-            <button class="btn" id="petToggle2">开 / 关</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>皮肤 <span class="count" id="skinCount"></span></label>
-          <div class="skin-pick-row">
-            <div class="skin-select" id="skinSelectBox">
-              <button class="ts-trigger" id="skTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
-                <span class="ts-name" id="skName">—</span>
-                <span class="ts-right" id="skRight"></span>
-                <span class="ts-caret" aria-hidden="true"></span>
-              </button>
-              <div class="ts-menu" id="skMenu" role="listbox" hidden></div>
+            <div class="set-row">
+              <div class="set-label">主题素材</div>
+              <div class="set-ctrl">
+                <button class="btn ghost" id="themeOpenDir">打开素材文件夹</button>
+              </div>
             </div>
-            <button class="btn" id="skinApply">应用</button>
+            <div class="set-row">
+              <div class="set-label">字号</div>
+              <div class="set-ctrl">
+                <input type="range" id="fontSize" min="12" max="22" step="1">
+                <span class="set-val"><output id="fontSizeOut">16</output>px</span>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">聊天字体</div>
+              <div class="set-ctrl">
+                <div class="seg" id="fontSeg">
+                  <button data-v="sans">默认</button>
+                  <button data-v="mono">Consolas 等宽</button>
+                </div>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">我的气泡颜色</div>
+              <div class="set-ctrl">
+                <div class="bubble-row">
+                  <button class="bubble-swatch active" data-v="gray" title="灰"><i></i></button>
+                  <button class="bubble-swatch" data-v="blue" title="蓝"><i></i></button>
+                  <button class="bubble-swatch" data-v="teal" title="青"><i></i></button>
+                  <button class="bubble-swatch" data-v="violet" title="紫"><i></i></button>
+                  <button class="bubble-swatch" data-v="green" title="绿"><i></i></button>
+                  <button class="bubble-swatch" data-v="amber" title="琥珀"><i></i></button>
+                </div>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">消息密度</div>
+              <div class="set-ctrl">
+                <div class="seg" id="densitySeg">
+                  <button data-v="compact">紧凑</button>
+                  <button data-v="normal">标准</button>
+                  <button data-v="relaxed">宽松</button>
+                </div>
+              </div>
+            </div>
           </div>
-          <p class="note">左边皮肤名，右边是待机第一帧的头部截图；选中后点「应用」热切换（无需重启桌宠，约 0.5 秒生效）。菜单里双击皮肤名可直接重命名。</p>
-        </div>
-        <div class="field">
-          <label>皮肤管理</label>
-          <div class="row">
-            <button class="btn ghost" id="skinOpenDir">打开皮肤文件夹</button>
-            <button class="btn ghost" id="skinImport">导入皮肤 (.zip)</button>
-            <button class="btn ghost" id="skinDelete">删除当前皮肤</button>
-            <button class="btn ghost" id="skinRefresh">刷新列表</button>
+        </section>
+
+        <!-- 聊天 -->
+        <section class="stab" data-tab="chat" hidden>
+          <h2>聊天</h2>
+          <div class="set-card">
+            <label class="set-row clickable">
+              <div class="set-label">显示思考过程</div>
+              <div class="set-ctrl"><input type="checkbox" id="showThinking" class="set-check"></div>
+            </label>
+            <label class="set-row clickable">
+              <div class="set-label">显示工具调用卡片</div>
+              <div class="set-ctrl"><input type="checkbox" id="showTools" class="set-check"></div>
+            </label>
           </div>
-          <p class="note">皮肤放在 <span class="mono">D:\pi-project\pi-desktop\pet\skins\&lt;名字&gt;\frames\&lt;状态&gt;\frame_01.png</span>。导入 zip 支持两种格式：<span class="mono">frames/</span> 目录结构，或 Codex Pet 图集包（<span class="mono">pet.json</span> + <span class="mono">spritesheet.webp/png</span>，自动切成帧和 16 向注视帧）。删除是直接删目录，不可撤销。</p>
-        </div>
-        <div class="field">
-          <label>启动时自动拉起桌宠</label>
-          <label class="check"><input type="checkbox" id="petAutoStart"> 应用启动时检查并启动桌宠</label>
-        </div>
-        <p class="note">桌宠本体在 D:\pi-pet，由 PowerShell 进程独立运行；这里只做开关和换肤。</p>
-      </section>
+        </section>
 
-      <!-- 模型 -->
-      <section class="stab" data-tab="model" hidden>
-        <h2>模型</h2>
-        <div class="field">
-          <label>当前模型</label>
-          <select class="mini-select wide" id="modelSelect2"></select>
-        </div>
-        <div class="field">
-          <label>思考等级</label>
-          <select class="mini-select wide" id="thinkingSelect2">
-            <option value="off">off</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-            <option value="max">max</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>导入模型</label>
-          <div class="row">
-            <button class="btn" id="modelImport">选择 models.json 文件</button>
-            <span class="muted" id="modelImportHint">支持整份 models.json 或 provider 片段</span>
+        <!-- 桌宠 -->
+        <section class="stab" data-tab="pet" hidden>
+          <h2>桌宠</h2>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-label">状态</div>
+              <div class="set-ctrl">
+                <span class="dot" id="petDot2"></span>
+                <span id="petStateText2" class="set-val">—</span>
+                <button class="btn" id="petToggle2">开 / 关</button>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">皮肤 <span class="count" id="skinCount"></span></div>
+              <div class="set-ctrl skin-pick-row">
+                <div class="skin-select" id="skinSelectBox">
+                  <button class="ts-trigger" id="skTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="ts-name" id="skName">—</span>
+                    <span class="ts-right" id="skRight"></span>
+                    <span class="ts-caret" aria-hidden="true"></span>
+                  </button>
+                  <div class="ts-menu" id="skMenu" role="listbox" hidden></div>
+                </div>
+                <button class="btn" id="skinApply">应用</button>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">皮肤管理</div>
+              <div class="set-ctrl set-btns">
+                <button class="btn ghost" id="skinOpenDir">打开皮肤文件夹</button>
+                <button class="btn ghost" id="skinImport">导入皮肤 (.zip)</button>
+                <button class="btn ghost" id="skinDelete">删除当前皮肤</button>
+                <button class="btn ghost" id="skinRefresh">刷新列表</button>
+              </div>
+            </div>
+            <label class="set-row clickable">
+              <div class="set-label">启动时自动拉起桌宠</div>
+              <div class="set-ctrl"><input type="checkbox" id="petAutoStart" class="set-check"></div>
+            </label>
           </div>
-          <p class="note">导入会合并进 <span class="mono">~/.pi/agent/models.json</span>（自动备份 .bak）。导入后需要重启 pi 才能看到新模型。</p>
-        </div>
+        </section>
 
-        <p class="note">模型来自 pi 的 ~/.pi/agent/models.json 与供应商配置。</p>
-      </section>
-
-      <!-- 资源 -->
-      <section class="stab" data-tab="resources" hidden>
-        <h2>资源</h2>
-        <div class="field">
-          <label>扩展 <span class="count" id="extCount"></span></label>
-          <div class="res-list" id="extList"></div>
-        </div>
-        <div class="field">
-          <label>技能 <span class="count" id="skillCount"></span></label>
-          <div class="res-list" id="skillList"></div>
-        </div>
-        <div class="field">
-          <label>命令</label>
-          <div class="res-list" id="cmdList"></div>
-        </div>
-      </section>
-
-      <!-- 关于 -->
-      <section class="stab" data-tab="about" hidden>
-        <h2>关于</h2>
-        <div class="field">
-          <label>pi 版本</label>
-          <div class="row">
-            <span class="mono" id="piVersion">—</span>
-            <span class="muted" id="piLatest"></span>
-            <button class="btn" id="checkUpdate">检查更新</button>
+        <!-- 模型 -->
+        <section class="stab" data-tab="model" hidden>
+          <h2>模型</h2>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-label">当前模型</div>
+              <div class="set-ctrl"><select class="mini-select wide" id="modelSelect2"></select></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">思考等级</div>
+              <div class="set-ctrl">
+                <select class="mini-select wide" id="thinkingSelect2">
+                  <option value="off">off</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="max">max</option>
+                </select>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">导入模型</div>
+              <div class="set-ctrl set-btns">
+                <button class="btn" id="modelImport">选择 models.json 文件</button>
+                <span class="set-val" id="modelImportHint"></span>
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="field">
-          <label>配置目录</label>
-          <div class="mono muted" id="cfgPath">—</div>
-        </div>
-        <div class="field">
-          <label>工作目录</label>
-          <div class="mono muted" id="cwdPath2">—</div>
-        </div>
-        <p class="note">pi-desktop v1.0.0 · WSL 后端 + Windows 原生窗口</p>
-      </section>
-    </div>
+        </section>
+
+        <!-- 资源 -->
+        <section class="stab" data-tab="resources" hidden>
+          <h2>资源</h2>
+          <div class="set-card">
+            <div class="set-block">
+              <div class="set-block-head">扩展 <span class="count" id="extCount"></span></div>
+              <div class="res-list" id="extList"></div>
+            </div>
+            <div class="set-block">
+              <div class="set-block-head">技能 <span class="count" id="skillCount"></span></div>
+              <div class="res-list" id="skillList"></div>
+            </div>
+            <div class="set-block">
+              <div class="set-block-head">命令</div>
+              <div class="res-list" id="cmdList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 关于 -->
+        <section class="stab" data-tab="about" hidden>
+          <h2>关于</h2>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-label">pi 版本</div>
+              <div class="set-ctrl">
+                <span class="mono" id="piVersion">—</span>
+                <span class="set-val" id="piLatest"></span>
+                <button class="btn" id="checkUpdate">检查更新</button>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">配置目录</div>
+              <div class="set-ctrl"><span class="mono set-val" id="cfgPath">—</span></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">工作目录</div>
+              <div class="set-ctrl"><span class="mono set-val" id="cwdPath2">—</span></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">状态调试页</div>
+              <div class="set-ctrl"><a href="/workbench.html" class="btn ghost set-link-btn" target="_blank" rel="noopener"><span class="ico sm ico-activity" aria-hidden="true"></span><span>打开状态调试页</span></a></div>
+            </div>
+          </div>
+          <div class="about-ver">pi-desktop v1.1.0 测试版</div>
+        </section>
+      </div>
       <div class="settings-foot">
-        <button class="btn" id="settingsClose">关闭</button>
+        <button class="btn" id="settingsClose">完成</button>
       </div>
     </div>
   </div>
@@ -463,7 +504,6 @@
           <button class="btn ghost" data-pick="bg">选择图片</button>
         </div>
       </div>
-      <p class="note">图片会另存为副本（<span class="mono">pi-avatar-xx / me-avatar-xx / bg-xx</span>），配色从背景图主色自动生成，不用手调。</p>
     </div>
     <footer class="modal-foot">
       <span class="muted" id="themeModalHint"></span>
@@ -472,6 +512,65 @@
     </footer>
   </div>
 </div>
+
+<!-- ===== 工作区目录选择器 ===== -->
+<div class="overlay" id="dirPickerOverlay" hidden>
+  <div class="modal dirpicker" role="dialog" aria-modal="true" aria-labelledby="dirPickerTitle">
+    <header class="modal-head">
+      <h3 id="dirPickerTitle">选择工作区目录</h3>
+      <button class="icon-btn ghost" id="dirPickerClose" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+    </header>
+    <div class="dirpicker-body">
+      <aside class="dirpicker-side" id="dirPickerSide"></aside>
+      <div class="dirpicker-main">
+        <div class="dirpicker-path">
+          <button class="btn ghost dp-navbtn" id="dirPickerBack" title="返回上一级（历史后退）" aria-label="返回上一级" disabled><span class="ico sm ico-arrow-left" aria-hidden="true"></span></button>
+          <button class="btn ghost dp-navbtn" id="dirPickerForward" title="下一级（历史前进）" aria-label="下一级" disabled><span class="ico sm ico-arrow-right" aria-hidden="true"></span></button>
+          <button class="btn ghost dp-navbtn" id="dirPickerUp" title="上一级目录" aria-label="上一级目录">↑</button>
+          <span class="mono" id="dirPickerPath">—</span>
+        </div>
+        <div class="dirpicker-list" id="dirPickerList"></div>
+      </div>
+    </div>
+    <footer class="modal-foot dirpicker-foot">
+      <input class="text-input" id="dirPickerInput" placeholder="输入目录路径" autocomplete="off">
+      <button class="btn ghost" id="dirPickerCancel">取消</button>
+      <button class="btn" id="dirPickerPick">选择当前目录</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== 保存冲突 ===== -->
+<div class="overlay" id="conflictOverlay" hidden>
+  <div class="modal conflict-modal" role="dialog" aria-modal="true" aria-labelledby="conflictTitle">
+    <header class="modal-head">
+      <h3 id="conflictTitle">文件已被修改</h3>
+    </header>
+    <div class="modal-body">
+      <p id="conflictText">磁盘上的文件内容已发生变化。</p>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn ghost" id="conflictCancel">取消</button>
+      <button class="btn ghost" id="conflictReload">重新加载</button>
+      <button class="btn" id="conflictOverwrite">覆盖保存</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== 快速打开 (Ctrl+P) ===== -->
+<div class="quick-open" id="quickOpen" hidden>
+  <div class="qo-box" role="dialog" aria-label="快速打开文件">
+    <div class="qo-input-row">
+      <span class="ico sm ico-search" aria-hidden="true"></span>
+      <input id="qoInput" type="text" placeholder="输入文件名快速打开…" autocomplete="off" spellcheck="false">
+      <span class="qo-count" id="qoCount"></span>
+    </div>
+    <div class="qo-list" id="qoList" role="listbox"></div>
+  </div>
+</div>
+
+<!-- ===== 文件树右键菜单 ===== -->
+<div class="fp-menu" id="fpMenu" hidden role="menu"></div>
 
 <script>
 window.addEventListener("error", (e) => { window.__bootError = (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || ""); });

@@ -10,7 +10,7 @@ const DIR = process.env.PI_DESK_CONFIG_DIR || join(homedir(), ".config", "pi-des
 const FILE = join(DIR, "settings.json");
 
 export const DEFAULTS = {
-  theme: "dark",              // dark | light | system
+  theme: "light",             // dark | light | system
   themes: {
     active: "",               // 激活的个性化主题 id，空 = 跟随 dark/light
   },
