@@ -255,7 +255,7 @@
       <button class="snav" data-tab="model"><span class="ico ico-microchip" aria-hidden="true"></span><span>模型</span></button>
       <button class="snav" data-tab="resources"><span class="ico ico-puzzle" aria-hidden="true"></span><span>资源</span></button>
       <button class="snav" data-tab="about"><span class="ico ico-info" aria-hidden="true"></span><span>关于</span></button>
-      <div class="settings-ver">v1.1.0 测试版</div>
+      <div class="settings-ver">v1.2.0</div>
     </nav>
 
     <div class="settings-main">
@@ -285,6 +285,7 @@
                   </button>
                   <div class="ts-menu" id="tsMenu" role="listbox" hidden></div>
                 </div>
+                <button class="btn ghost" id="themeEdit" title="修改当前主题的头像和背景图">编辑</button>
                 <button class="btn ghost" id="themeRename" title="重命名当前主题">重命名</button>
                 <button class="btn ghost" id="themeDelete" title="删除当前主题">删除</button>
               </div>
@@ -306,8 +307,8 @@
               <div class="set-label">聊天字体</div>
               <div class="set-ctrl">
                 <div class="seg" id="fontSeg">
-                  <button data-v="sans">默认</button>
-                  <button data-v="mono">Consolas 等宽</button>
+                  <button data-v="sans">界面等宽</button>
+                  <button data-v="mono">Consolas</button>
                 </div>
               </div>
             </div>
@@ -391,6 +392,68 @@
               <div class="set-label">启动时自动拉起桌宠</div>
               <div class="set-ctrl"><input type="checkbox" id="petAutoStart" class="set-check"></div>
             </label>
+            <div class="set-row">
+              <div class="set-label">位置记忆</div>
+              <div class="set-ctrl">
+                <span class="set-val" id="petPosHint">拖动桌宠后会自动记住位置</span>
+                <button class="btn ghost" id="petResetPos">重置位置</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-label">动作预览</div>
+              <div class="set-ctrl pet-preview-ctrl">
+                <div class="pet-preview-grid" id="petPreviewGrid"></div>
+                <span class="set-val pet-preview-hint" id="petPreviewHint"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-label">注视鼠标</div>
+              <div class="set-ctrl">
+                <input type="checkbox" id="petGazeOn" class="set-check" title="开启/关闭注视">
+                <input type="range" id="petGazeRadius" min="0" max="1200" step="20" class="pet-range" aria-label="注视半径">
+                <span class="set-val" id="petGazeOut">520 px</span>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">动画速度</div>
+              <div class="set-ctrl">
+                <div class="seg" id="petSpeedSeg">
+                  <button type="button" data-v="0.5">0.5×</button>
+                  <button type="button" data-v="1">1×</button>
+                  <button type="button" data-v="1.5">1.5×</button>
+                </div>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">勿扰模式</div>
+              <div class="set-ctrl">
+                <div class="seg" id="petDndSeg">
+                  <button type="button" data-v="0">关闭</button>
+                  <button type="button" data-v="30">30 分钟</button>
+                  <button type="button" data-v="60">1 小时</button>
+                </div>
+                <span class="set-val" id="petDndHint">未开启</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-card">
+            <div class="set-block">
+              <div class="set-block-head">余额配置 <span class="muted" id="balPath"></span></div>
+              <div id="balForm" class="bal-form"></div>
+              <div class="set-btns bal-actions">
+                <button class="btn ghost" id="balAdd">添加供应商</button>
+                <button class="btn ghost" id="balOpenFile">打开配置文件</button>
+                <button class="btn" id="balSave">保存</button>
+              </div>
+              <div class="set-val bal-hint" id="balHint"></div>
+            </div>
           </div>
         </section>
 
@@ -468,7 +531,7 @@
               <div class="set-ctrl"><a href="/workbench.html" class="btn ghost set-link-btn" target="_blank" rel="noopener"><span class="ico sm ico-activity" aria-hidden="true"></span><span>打开状态调试页</span></a></div>
             </div>
           </div>
-          <div class="about-ver">pi-desktop v1.1.0 测试版</div>
+          <div class="about-ver">pi-desktop v1.2.0</div>
         </section>
       </div>
       <div class="settings-foot">

@@ -37,6 +37,15 @@ const argOf = (name, fallback) => {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 };
 const PORT = parseInt(argOf("port", process.env.PI_DESK_PORT || String(DEFAULT_PORT)), 10);
+const ORIGIN = `http://127.0.0.1:${PORT}`;
+pet.setPetOrigin(ORIGIN);
+// 每个后端实例一条独立桌宠通道：8900 = prod（共享 pet 目录），8898 等 = pet-<port>
+const PET_CHANNEL = pet.configurePetChannel({
+  port: PORT,
+  sharedDir: process.env.PI_PET_SHARED_DIR || "",
+  stateDir: process.env.PI_PET_DIR || "",
+  id: process.env.PI_PET_INSTANCE || "",
+});
 let CWD = argOf("cwd", process.env.PI_DESK_CWD || process.cwd());
 
 const app = express();
@@ -78,18 +87,63 @@ const WB_DIR = process.env.PI_WORKBENCH_DIR || join(homedir(), ".config", "pi-de
 const wb = new WorkbenchState({ dir: WB_DIR });
 wb.processBoot({ cwd: CWD, pid: process.pid });
 
-// 桌宠联动：工作台作为唯一状态出口（只在日常实例驱动桌宠；调试实例 8898 不碰正式桌宠）
+// 桌宠联动：工作台作为唯一状态出口。现在每个实例有自己的桌宠通道（独立 StateDir + InstanceId），
+// 8900 驱动正式桌宠，8898 等调试实例驱动自己的测试桌宠，互不抢占。
 // 走 pet.events.jsonl（带 seq + authoritative），不直接改 state.json，避免和 pi-pet 扩展互相覆盖
-const PET_DRIVE = PORT === DEFAULT_PORT || process.env.PI_DESK_PET_DRIVE === "1";
+const PET_DRIVE = process.env.PI_DESK_PET_DRIVE !== "0";
 let petSeq = 0;
 let petLastKey = "";
 let petLastSentAt = 0;
 let petTransientDone = "";
+let petLastApprovalSig = "";
 const PET_TOOL_MSG = {
   bash: "正在执行命令…", read: "正在读文件…", write: "正在写文件…", edit: "正在改文件…",
   grep: "正在搜索代码…", find: "正在找文件…", ls: "正在看目录…",
   web_search: "正在查资料…", deepseek_search: "正在联网搜索…", deepseek_fetch: "正在抓网页…",
 };
+
+function cleanOneLine(s) {
+  return String(s ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function clipText(s, max) {
+  const arr = [...String(s ?? "")];
+  return arr.length > max ? arr.slice(0, max - 1).join("") + "…" : arr.join("");
+}
+
+/** 审批条目 -> 桌宠展示用标题（工具名 + 文件名，脱敏/截断，不带完整路径或命令） */
+function approvalDisplay(a = {}) {
+  const msg = String(a.message || "");
+  let tool = "";
+  let target = "";
+  const mt = msg.match(/工具[：:]\s*([^\r\n]+)/);
+  if (mt) tool = cleanOneLine(mt[1]);
+  const mo = msg.match(/对象[：:]\s*([^\r\n]+)/);
+  if (mo) target = cleanOneLine(mo[1]);
+  if (!tool || !target) {
+    const t = cleanOneLine(a.title);
+    const m = t.match(/^(?:工具[：:]\s*)?([A-Za-z][\w-]*)\s+(.+)$/);
+    if (m) { if (!tool) tool = m[1]; if (!target) target = cleanOneLine(m[2]); }
+    else if (!tool) tool = t || cleanOneLine(a.method) || "操作";
+  }
+  if (target) {
+    if (tool === "bash") target = "";
+    else target = target.replace(/\\/g, "/").split("/").filter(Boolean).pop() || target;
+  }
+  if (!tool) tool = cleanOneLine(a.method) || "操作";
+  const raw = [tool, target].filter(Boolean).join(" ").trim() || "需要确认";
+  return {
+    id: String(a.id),
+    tool,
+    title: clipText(raw, 20),
+    bubble: clipText(raw, 24),
+    confirmable: a.method === "confirm",
+  };
+}
+
+function approvalViewItems() {
+  return (wb.state?.approvals?.pending || []).map(approvalDisplay);
+}
 
 function petViewState() {
   const pending = wb.state?.approvals?.pending || [];
@@ -97,13 +151,19 @@ function petViewState() {
     return {
       key: `wait:${pending.map((a) => a.id).join(",")}`,
       state: "waiting",
-      msg: pending.length > 1 ? `有 ${pending.length} 项等你确认` : "等你确认",
+      // 气泡只提示待审批数量，具体文件/工具放右键菜单与审批中心
+      msg: `待审批 ${pending.length} 项`,
       heartbeat: true,
     };
   }
   const runs = wb.state?.runs || [];
-  const cur = runs.find((r) => r.id === wb.state.currentRunId) || runs[runs.length - 1] || null;
-  if (!cur) return { key: "idle", state: "idle", msg: "", heartbeat: false };
+  const curRunId = wb.state?.currentRunId || null;
+  const cur = curRunId ? (runs.find((r) => r.id === curRunId) || null) : null;
+  const curSessionId = wb.state?.session?.id || null;
+  // 当前 Run 属于旧会话（切会话/新会话后遗留）时，桌宠不再持续报旧状态
+  if (!cur || (cur.sessionId && curSessionId && cur.sessionId !== curSessionId)) {
+    return { key: "idle", state: "idle", msg: "", heartbeat: false };
+  }
   switch (cur.status) {
     case "running":
     case "retrying": {
@@ -117,7 +177,8 @@ function petViewState() {
     case "failed":
       return { key: `fail:${cur.id}`, state: "failed", msg: "这轮出错了，等你来看…", heartbeat: true };
     case "interrupted":
-      return { key: `intr:${cur.id}`, state: "failed", msg: "服务重启，运行中断了", heartbeat: true };
+      // 中断只提示一次（随后回 idle），不再 heartbeat 常驻报错
+      return { key: `intr:${cur.id}`, state: "failed", msg: "运行中断了", transient: true, revertAfter: 3200 };
     case "done":
       return { key: `done:${cur.id}`, state: "waving", msg: "搞定啦！", transient: true, revertAfter: 2400 };
     case "aborted":
@@ -127,9 +188,22 @@ function petViewState() {
   }
 }
 
+function syncPetApprovals(force = false) {
+  if (!PET_DRIVE) return;
+  try {
+    const items = approvalViewItems();
+    const sig = JSON.stringify(items.map((i) => [i.id, i.title, i.tool, i.confirmable]));
+    if (!force && sig === petLastApprovalSig) return;
+    petLastApprovalSig = sig;
+    petSeq++;
+    pet.sendPetEvent({ cmd: "approval", items, origin: ORIGIN, ts: Date.now(), seq: petSeq });
+  } catch {}
+}
+
 function syncPetViewState(force = false) {
   if (!PET_DRIVE) return;
   try {
+    syncPetApprovals(force);
     const view = petViewState();
     const now = Date.now();
     if (view.transient) {
@@ -138,13 +212,13 @@ function syncPetViewState(force = false) {
       petLastKey = view.key;
       petLastSentAt = now;
       petSeq++;
-      pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, ts: now, seq: petSeq, authoritative: true });
+      pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, origin: ORIGIN, ts: now, seq: petSeq, authoritative: true });
       const revertKey = view.key;
       const t = setTimeout(() => {
         try {
           if (petTransientDone !== revertKey) return;
           petSeq++;
-          pet.sendPetEvent({ cmd: "state", state: "idle", msg: "", ts: Date.now(), seq: petSeq, authoritative: true });
+          pet.sendPetEvent({ cmd: "state", state: "idle", msg: "", origin: ORIGIN, ts: Date.now(), seq: petSeq, authoritative: true });
           petLastKey = "idle";
         } catch {}
       }, view.revertAfter || 2200);
@@ -156,10 +230,100 @@ function syncPetViewState(force = false) {
     petLastKey = view.key;
     petLastSentAt = now;
     petSeq++;
-    pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, ts: now, seq: petSeq, authoritative: true });
+    pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, origin: ORIGIN, ts: now, seq: petSeq, authoritative: true });
   } catch {}
 }
 setInterval(() => { try { syncPetViewState(false); } catch {} }, 2000).unref?.();
+
+// ---------- 桌宠 -> 后端动作（pet.actions.jsonl）----------
+let uiThemeSnapshot = null;
+let uiActionSeq = 0;
+let pendingUiActions = [];
+function queueUiAction(action) {
+  const rec = { id: ++uiActionSeq, ts: Date.now(), ...action };
+  pendingUiActions.push(rec);
+  const now = Date.now();
+  pendingUiActions = pendingUiActions.filter((a) => now - a.ts < 12000).slice(-8);
+  return rec;
+}
+function recentUiActions() {
+  const now = Date.now();
+  pendingUiActions = pendingUiActions.filter((a) => now - a.ts < 12000);
+  return pendingUiActions;
+}
+function openExternalUrl(url) {
+  const rundll32 = process.platform === "win32" ? "rundll32.exe" : "/mnt/c/Windows/System32/rundll32.exe";
+  const child = spawn(rundll32, ["url.dll,FileProtocolHandler", String(url)], { detached: true, stdio: "ignore", windowsHide: true });
+  child.on("error", () => {});
+  child.unref();
+}
+
+function applyUiResponse(id, payload, source = "ui") {
+  const pending = wb.state?.approvals?.pending || [];
+  const item = pending.find((a) => String(a.id) === String(id));
+  if (!item) return { ok: false, error: "这条审批已失效" };
+  if (item.expiresAt && Date.now() > Number(item.expiresAt)) return { ok: false, error: "这条审批已过期" };
+  const ok = pi.respondUi(item.id, payload);
+  if (ok) {
+    try { wb.handleUiResponse(item.id, payload); } catch {}
+    try { wb.noteControl("ui_response", { id: String(item.id), source }, { ok: true }); } catch {}
+    try { syncPetViewState(true); } catch {}
+    try { broadcast({ type: "workbench", data: wb.summary() }); } catch {}
+  }
+  return ok ? { ok: true } : { ok: false, error: "pi 未连接" };
+}
+
+const petHandledIds = new Set();
+async function handlePetOpenAction(act) {
+  const raw = String(act.target || "workbench");
+  const kind = raw === "settings" ? "settings" : raw === "approval" || raw === "approvals" ? "approval" : raw === "error" ? "error" : "workbench";
+  const targetId = act.id ? String(act.id) : null;
+  // 1) 先通过 WebSocket 通知已打开的前端执行页面动作（不阻塞，窗口最小化恢复后也能处理）
+  try { broadcast({ type: "ui-action", data: { kind, targetId } }); } catch {}
+  // 2) 有桌面壳时：只让壳做原生窗口唤起/还原（tray 轮询执行，不再同步 evaluate_js）
+  const shell = await pet.shellPid();
+  if (shell) {
+    queueUiAction({ kind, ...(targetId ? { targetId } : {}) });
+    return;
+  }
+  // 3) 没有桌面壳才用浏览器兜底
+  let url = `${ORIGIN}/`;
+  if (kind === "settings") url = `${ORIGIN}/?pet=settings`;
+  else if (kind === "approval") url = `${ORIGIN}/?approval=${encodeURIComponent(targetId || "all")}`;
+  else if (kind === "error") url = `${ORIGIN}/?focus=error`;
+  try { openExternalUrl(url); } catch {}
+}
+
+async function handlePetAction(act) {
+  if (!act || typeof act !== "object" || !PET_DRIVE) return;
+  const now = Date.now();
+  const ts = Number(act.ts || 0);
+  if (ts > 0 && (now - ts > 60000 || ts - now > 60000)) return; // 过期动作忽略
+  if (act.type === "approval") {
+    const id = String(act.id ?? "");
+    const decision = act.decision === "allow" ? "allow" : act.decision === "deny" ? "deny" : "";
+    if (!id || !decision) return;
+    const item = (wb.state?.approvals?.pending || []).find((a) => String(a.id) === id);
+    if (!item || item.method !== "confirm") return;
+    if (item.expiresAt && now > Number(item.expiresAt)) return;
+    const key = `approval:${item.id}`;
+    if (petHandledIds.has(key)) return;
+    petHandledIds.add(key);
+    if (petHandledIds.size > 300) petHandledIds.delete(petHandledIds.values().next().value);
+    applyUiResponse(item.id, { confirmed: decision === "allow" }, "pet");
+  } else if (act.type === "open") {
+    await handlePetOpenAction(act);
+  }
+}
+
+setInterval(async () => {
+  try {
+    if (!PET_DRIVE) return;   // PI_DESK_PET_DRIVE=0 时才禁用
+    for (const act of pet.drainPetActions()) {
+      try { await handlePetAction(act); } catch {}
+    }
+  } catch {}
+}, 300).unref?.();
 
 wb.on("event", (ev) => {
   broadcast({ type: "workbench-event", data: { seq: ev.seq, ts: ev.ts, kind: ev.kind, transient: !!ev.transient } });
@@ -272,6 +436,9 @@ async function snapshot() {
       state: pet.petState(),
       // 不走 PowerShell 实时查进程，避免首屏多等 2-5 秒；前端 /api/pet/state 会补
       running: pet.cachedPetRunning(),
+      config: pet.getPetConfig(),
+      origin: ORIGIN,
+      channel: pet.petChannelInfo(),
       ...pet.skins(),
     },
     workbench: wb.summary(),
@@ -279,7 +446,7 @@ async function snapshot() {
 }
 
 // ---------- HTTP API ----------
-app.get("/api/health", (_req, res) => res.json({ ok: true, app: "pi-desktop", pid: process.pid, port: PORT, cwd: CWD, alive: pi.alive, starting: piStarting }));
+app.get("/api/health", (_req, res) => res.json({ ok: true, app: "pi-desktop", pid: process.pid, port: PORT, origin: ORIGIN, cwd: CWD, alive: pi.alive, starting: piStarting, petChannel: pet.petChannelInfo() }));
 
 // ---------- 历史消息缓存 ----------
 // 切换大会话时 pi 要重新解析 jsonl（7MB 约 1-3 秒，23MB 能到 7 秒）。
@@ -636,6 +803,13 @@ app.post("/api/ui-response", (req, res) => {
   if (typeof value !== "undefined") payload.value = value;
   if (typeof confirmed !== "undefined") payload.confirmed = confirmed;
   if (cancelled) payload.cancelled = true;
+  const pending = wb.state?.approvals?.pending || [];
+  const item = pending.find((a) => String(a.id) === String(id));
+  if (item) {
+    const ret = applyUiResponse(item.id, payload, req.body?.source === "pet" ? "pet" : "ui");
+    return res.json(ret);
+  }
+  // 状态机里没记录（旧事件/回放丢失）时保持原来的直通行为
   const ok = pi.respondUi(id, payload);
   if (ok) { try { wb.handleUiResponse(id, payload); } catch {} }
   res.json({ ok });
@@ -647,7 +821,19 @@ const resolveRunId = (raw) => {
   return id === "current" ? (wb.state.currentRunId || "") : id;
 };
 app.get("/api/workbench/state", (_req, res) => res.json(wb.snapshot()));
-app.get("/api/workbench/brief", (_req, res) => res.json(wb.brief()));
+app.get("/api/workbench/brief", (_req, res) => res.json({ ...wb.brief(), origin: ORIGIN, bootId: process.pid, theme: config.getSettings().theme || "light", uiTheme: uiThemeSnapshot, dnd: pet.isDndActive(), uiActions: recentUiActions(), petChannel: pet.petChannelInfo() }));
+app.post("/api/ui/theme", (req, res) => {
+  const b = req.body || {};
+  const cut = (v) => String(v ?? "").replace(/[^#0-9a-zA-Z(),.%\s-]/g, "").slice(0, 64);
+  uiThemeSnapshot = {
+    dark: !!b.dark,
+    bg: cut(b.bg),
+    fg: cut(b.fg),
+    border: cut(b.border),
+    at: Date.now(),
+  };
+  res.json({ ok: true });
+});
 app.get("/api/workbench/approvals", (_req, res) => {
   res.json({ ...wb.approvalsSnapshot(), policies: approvals.listPolicies(), permissionsFile: approvals.permissionsFile() });
 });
@@ -902,7 +1088,46 @@ app.post("/api/compact", async (req, res) => {
 // ---------- 桌宠 ----------
 app.get("/api/pet/state", async (_req, res) => {
   // 轻量：轮询用。state.json 是本地读，running 走 15s 缓存
-  res.json({ state: pet.petState(), running: await pet.isPetRunning() });
+  res.json({ state: pet.petState(), running: await pet.isPetRunning(), config: pet.getPetConfig(), origin: ORIGIN, channel: pet.petChannelInfo() });
+});
+
+// 桌宠配置（速度 / 注视半径 / 勿扰）
+app.get("/api/pet/config", (_req, res) => res.json({ config: pet.getPetConfig(), origin: ORIGIN, channel: pet.petChannelInfo() }));
+app.post("/api/pet/config", (req, res) => {
+  try { res.json({ ok: true, config: pet.savePetConfig(req.body || {}) }); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 位置记忆重置
+app.post("/api/pet/reset-pos", (_req, res) => {
+  try { res.json(pet.resetPetPos()); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 设置页动作预览
+app.post("/api/pet/preview", async (req, res) => {
+  const allowed = ["idle", "running", "running-right", "running-left", "review", "waiting", "failed", "waving", "jumping"];
+  const state = String(req.body?.state || "");
+  if (!allowed.includes(state)) return res.status(400).json({ error: "未知动作状态" });
+  try {
+    if (!(await pet.isPetRunning())) return res.status(409).json({ error: "桌宠未在运行" });
+    const msg = req.body?.msg ? String(req.body.msg).slice(0, 60) : "";
+    const r = pet.sendPetEvent({ cmd: "preview", state, msg });
+    res.json({ ok: true, state, event: r.event });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 余额配置（可视化编辑 balance.json；密钥只回掩码）
+app.get("/api/pet/balance", (_req, res) => {
+  try { res.json(pet.getBalanceConfig()); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post("/api/pet/balance", (req, res) => {
+  try { res.json(pet.saveBalanceConfig(req.body?.providers)); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.post("/api/pet/balance/open", async (_req, res) => {
+  try { res.json(await pet.openBalanceConfigFile()); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/pet/skin/:id", (req, res) => {
@@ -932,11 +1157,15 @@ app.get("/api/asset/pet/:skin/:state/:file", (req, res) => {
 
 app.get("/api/pet", async (_req, res) => {
   // 这个接口给「打开应用时判断要不要拉起桌宠」用，必须拿真实状态，不能吃缓存
-  res.json({ state: pet.petState(), running: await pet.isPetRunning({ force: true }), ...pet.skins() });
+  res.json({ state: pet.petState(), running: await pet.isPetRunning({ force: true }), config: pet.getPetConfig(), origin: ORIGIN, channel: pet.petChannelInfo(), ...pet.skins() });
 });
 
 app.post("/api/pet/start", async (_req, res) => {
-  try { res.json(await pet.startPet()); } catch (e) { res.status(500).json({ error: e.message }); }
+  try {
+    const r = await pet.startPet();
+    try { syncPetViewState(true); } catch {}
+    res.json(r);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post("/api/pet/stop", async (_req, res) => {
   try { res.json(await pet.stopPet()); } catch (e) { res.status(500).json({ error: e.message }); }
@@ -994,12 +1223,9 @@ app.post("/api/settings", (req, res) => {
 app.post("/api/open-url", (req, res) => {
   const url = String(req.body?.url || "");
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: "只支持 http/https 链接" });
-  const rundll32 = process.platform === "win32" ? "rundll32.exe" : "/mnt/c/Windows/System32/rundll32.exe";
   try {
     // rundll32 直接把 URL 交给默认浏览器；不走 cmd，带 & 的链接也不会被拆
-    const child = spawn(rundll32, ["url.dll,FileProtocolHandler", url], { detached: true, stdio: "ignore", windowsHide: true });
-    child.on("error", () => {});
-    child.unref();
+    openExternalUrl(url);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1014,6 +1240,7 @@ app.get("/api/theme-asset/:id/:file", (req, res) => {
   try {
     const p = themes.themeAssetPath(String(req.params.id), String(req.params.file));
     const ext = p.split(".").pop().toLowerCase();
+    res.set("Cache-Control", "no-cache");
     res.type(ext === "png" ? "image/png" : ext === "jpg" || ext === "jpeg" ? "image/jpeg"
       : ext === "webp" ? "image/webp" : ext === "gif" ? "image/gif" : "application/octet-stream");
     res.send(readFileSync(p));
@@ -1023,6 +1250,13 @@ app.get("/api/theme-asset/:id/:file", (req, res) => {
 app.post("/api/themes/import", (req, res) => {
   try {
     const theme = themes.importTheme(req.body || {});
+    res.json({ ok: true, theme, ...themes.listThemes() });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+app.post("/api/themes/:id/update", (req, res) => {
+  try {
+    const theme = themes.updateTheme(String(req.params.id), req.body || {});
     res.json({ ok: true, theme, ...themes.listThemes() });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -1211,7 +1445,7 @@ wss.on("connection", async (ws) => {
 // 先让端口通（health/静态页/接口可用），pi 的冷启动放到后台；
 // 否则壳要等 pi 完全就绪才敢开窗口。
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`[pi-desktop] http://127.0.0.1:${PORT}  (cwd=${CWD})`);
+  console.log(`[pi-desktop] http://127.0.0.1:${PORT}  (cwd=${CWD}, petChannel=${PET_CHANNEL.instanceId} stateDir=${PET_CHANNEL.stateDirWin})`);
   pi.start().catch((e) => {
     piStarting = false;
     console.error(`[pi-desktop] pi 启动失败: ${e.message}`);

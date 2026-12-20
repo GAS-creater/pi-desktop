@@ -446,21 +446,91 @@ def save_geom(win):
         log("保存窗口位置失败:", e)
 
 
-def dark_titlebar(win):
-    """Windows 10/11 深色标题栏 + Win11 标题栏配色。"""
+def _system_theme_dark() -> bool:
+    """读 Windows 个性化里的应用深浅色；读不到按浅色处理。"""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return int(val) == 0
+    except Exception:
+        return False
+
+
+def _resolve_titlebar_dark(theme) -> bool:
+    t = str(theme or "").strip().lower()
+    if t == "dark":
+        return True
+    if t == "light":
+        return False
+    return _system_theme_dark()
+
+
+def _css_color_to_colorref(value):
+    """把 CSS rgb()/hex 颜色转成 Win32 COLORREF (0x00BBGGRR)；解析失败返回 None。"""
+    try:
+        raw = str(value or "").strip()
+        if raw.startswith("rgb"):
+            nums = raw[raw.find("(") + 1: raw.find(")")].split(",")
+            r, g, b = (int(float(nums[i].strip())) for i in range(3))
+        else:
+            h = raw.lstrip("#")
+            if len(h) == 3:
+                h = "".join(c * 2 for c in h)
+            if len(h) != 6:
+                return None
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return (max(0, min(255, r))) | ((max(0, min(255, g))) << 8) | ((max(0, min(255, b))) << 16)
+    except Exception:
+        return None
+
+
+def set_titlebar_theme(win, dark: bool, colors=None):
+    """Windows 标题栏跟随应用主题与当前背景色。
+
+    DWMWA_USE_IMMERSIVE_DARK_MODE(20/19) 控制系统按钮与旧系统深浅；
+    Win11 用 DWMWA_CAPTION_COLOR(35) / TEXT_COLOR(36) / BORDER_COLOR(34)
+    直接套用与页面一致的配色；Win10 不支持时自动退回系统浅/深标题栏。
+    colors 可传 {"bg": "rgb(...)", "fg": "...", "border": "..."}（来自前端实时计算值）。
+    """
     try:
         hwnd = int(win.native.Handle.ToInt64())
         dwm = ctypes.windll.dwmapi
-        one = ctypes.c_int(1)
-        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(one), ctypes.sizeof(one))  # DARK_MODE
-        # Win11: DWMWA_CAPTION_COLOR = 35, COLORREF = 0x00BBGGRR
-        color = ctypes.c_uint(0x0010100E)  # 深色 #0E1010 -> BGR
-        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))
-        text = ctypes.c_uint(0x00ECE9E9)
-        dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), ctypes.sizeof(text))
-        log("标题栏已切深色")
+        try:
+            dwm.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+            dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+        except Exception:
+            pass
+        flag = ctypes.c_int(1 if dark else 0)
+        hr = dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(flag), ctypes.sizeof(flag))
+        if hr != 0:
+            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(flag), ctypes.sizeof(flag))  # 旧版 Win10
+        if dark:
+            caption, text_col, border = 0x0015110F, 0x00F6F2F0, 0x003C312B  # #0F1115 / #F0F2F6 / #2B313C
+        else:
+            caption, text_col, border = 0x00ECF2F5, 0x001D2327, 0x00CCD9E0  # #F5F2EC / #27231D / #E0D9CC
+        if isinstance(colors, dict):
+            caption = _css_color_to_colorref(colors.get("bg")) or caption
+            text_col = _css_color_to_colorref(colors.get("fg")) or text_col
+            border = _css_color_to_colorref(colors.get("border")) or border
+        for attr, val in ((35, caption), (36, text_col), (34, border)):
+            color = ctypes.c_uint(val)
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(color), ctypes.sizeof(color))
+        try:
+            # 让非客户区立即重绘
+            user32 = ctypes.windll.user32
+            SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
+        except Exception:
+            pass
+        if _TRAY.get("titlebar_dark") != dark:
+            _TRAY["titlebar_dark"] = dark
+            log("标题栏已切" + ("深色" if dark else "浅色"))
     except Exception as e:
-        log("深色标题栏失败（不影响使用）:", e)
+        log("标题栏主题设置失败（不影响使用）:", e)
 
 
 def icon_path() -> str:
@@ -521,18 +591,30 @@ PET_PID_FILE = "shell.pid"
 
 
 def pet_dir() -> str:
-    """桌宠状态目录：quit.flag / shell.pid 都放这（和 server/pet.js 的 PI_PET_DIR 同一处）。"""
+    """本实例的桌宠运行目录：quit.flag / shell.pid 放这（和 server/pet.js 同一套端口隔离规则）。
+
+    8900 正式实例 -> pet；其它端口（如 8898 调试实例）-> pet-<port>，避免两个壳互相写退出标记。
+    共享的皮肤/余额/脚本仍在 pet 目录，仅运行态文件隔离。
+    """
     if os.environ.get("PI_PET_WIN_DIR"):
         return PET_WIN_DIR
-    if os.path.isdir(PET_WIN_DIR):
-        return PET_WIN_DIR
+    base = PET_WIN_DIR
+    if PORT != 8900:
+        d = f"{base}-{PORT}"
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        return d
+    if os.path.isdir(base):
+        return base
     here = os.path.dirname(
         os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)
     )
     for p in (os.path.join(here, "pet"), os.path.join(here, "..", "pet")):
         if os.path.isdir(p):
             return os.path.abspath(p)
-    return PET_WIN_DIR
+    return base
 
 
 def write_shell_pid():
@@ -685,6 +767,8 @@ _TRAY = {
     "alert_icon": None,
     "normal_icon": None,
     "click_action": None,
+    "titlebar_dark": None,
+    "titlebar_sig": None,
 }
 _TRAY_STOP = threading.Event()
 _TRAY_STARTED = False
@@ -775,8 +859,36 @@ def _tray_balloon(title: str, body: str, kind: str = "info", action=None) -> Non
         log("托盘通知失败:", e)
 
 
-def _focus_main(action=None) -> None:
-    """把主窗口拉到前台；必要时回调前端 JS 打开审批中心/对齐会话。"""
+def _run_js_async(win, js: str) -> None:
+    """在独立线程里执行前端 JS，避免 WebView2 阻塞托盘/轮询线程导致界面卡死。"""
+    def _worker():
+        try:
+            time.sleep(0.12)  # 先让窗口恢复绘制
+            win.evaluate_js(js)
+        except Exception as e:
+            log("前端回调失败（不影响使用）:", e)
+    threading.Thread(target=_worker, name="focus-js", daemon=True).start()
+
+
+def _action_to_js(action):
+    kind, payload = action if isinstance(action, (tuple, list)) else (action, None)
+    if kind == "approval":
+        if payload:
+            return "window.__openApprovalCenter && window.__openApprovalCenter(%s)" % json.dumps(str(payload))
+        return "window.__openApprovalCenter && window.__openApprovalCenter()"
+    if kind == "run":
+        return "window.__focusFromNotification && window.__focusFromNotification(%s)" % json.dumps(payload or "")
+    if kind == "settings":
+        return "window.__openPetSettings && window.__openPetSettings()"
+    if kind == "error":
+        return "window.__focusError && window.__focusError(%s)" % json.dumps(payload or "")
+    if kind == "workbench":
+        return "window.__focusWorkbench && window.__focusWorkbench()"
+    return ""
+
+
+def _focus_main(action=None, run_js: bool = True) -> None:
+    """把主窗口拉到前台；需要时异步回调前端 JS。"""
     hwnd = _TRAY.get("main_hwnd")
     if hwnd:
         try:
@@ -786,13 +898,11 @@ def _focus_main(action=None) -> None:
         except Exception as e:
             log("托盘唤醒窗口失败:", e)
     win = _TRAY.get("win")
-    if win and action:
+    if win and action and run_js:
         try:
-            kind, session = action if isinstance(action, (tuple, list)) else (action, None)
-            if kind == "approval":
-                win.evaluate_js("window.__openApprovalCenter && window.__openApprovalCenter()")
-            elif kind == "run":
-                win.evaluate_js("window.__focusFromNotification && window.__focusFromNotification(%s)" % json.dumps(session or ""))
+            js = _action_to_js(action)
+            if js:
+                _run_js_async(win, js)
         except Exception as e:
             log("托盘点击回调前端失败:", e)
 
@@ -878,11 +988,50 @@ def _tray_poll_loop() -> None:
     """轮询工作台摘要：更新托盘图标/提示，待审批与任务结束弹系统气泡。"""
     last_approval_sig = ""
     last_run = None
-    while not _TRAY_STOP.wait(1.6):
+    last_ui_action = 0
+    last_boot_id = None
+    while not _TRAY_STOP.wait(0.4):
         brief = _fetch_brief()
         if not brief:
             continue
         try:
+            # 标题栏跟随应用主题：优先使用前端上报的实时计算色（含自定义主题色相）
+            win_obj = _TRAY.get("win")
+            if win_obj is not None:
+                ui_theme = brief.get("uiTheme") or None
+                if isinstance(ui_theme, dict) and (ui_theme.get("bg") or ui_theme.get("dark") is not None):
+                    want_dark = bool(ui_theme.get("dark")) if ui_theme.get("dark") is not None else _resolve_titlebar_dark(brief.get("theme"))
+                    colors = {"bg": ui_theme.get("bg"), "fg": ui_theme.get("fg"), "border": ui_theme.get("border")}
+                    sig = (want_dark, colors["bg"], colors["fg"], colors["border"])
+                    if _TRAY.get("titlebar_sig") != sig:
+                        _TRAY["titlebar_sig"] = sig
+                        set_titlebar_theme(win_obj, want_dark, colors)
+                elif brief.get("theme"):
+                    want_dark = _resolve_titlebar_dark(brief.get("theme"))
+                    sig = (want_dark, None, None, None)
+                    if _TRAY.get("titlebar_sig") != sig:
+                        _TRAY["titlebar_sig"] = sig
+                        set_titlebar_theme(win_obj, want_dark)
+
+            boot_id = brief.get("bootId")
+            if boot_id != last_boot_id:
+                last_boot_id = boot_id
+                last_ui_action = 0
+            # 桌宠菜单/单击触发的窗口动作（打开工作台 / 设置 / 审批详情 / 错误定位）
+            for act in (brief.get("uiActions") or []):
+                try:
+                    aid = int(act.get("id") or 0)
+                except Exception:
+                    continue
+                if aid <= last_ui_action:
+                    continue
+                last_ui_action = max(last_ui_action, aid)
+                kind = act.get("kind") or "workbench"
+                payload = act.get("targetId")
+                # 页面动作已由后端 WebSocket 下发给前端；这里只负责还原/激活原生窗口
+                _focus_main((kind, payload), run_js=False)
+
+            dnd = bool(brief.get("dnd"))
             pending = int(brief.get("pendingApprovals") or 0)
             titles = brief.get("approvalTitles") or []
             run = brief.get("run") or None
@@ -918,10 +1067,11 @@ def _tray_poll_loop() -> None:
             sig = f"{pending}|" + ";".join(str(t or "") for t in titles)
             if pending > 0 and sig != last_approval_sig:
                 last_approval_sig = sig
-                body = (titles[0] if titles else "pi 需要你的确认")
-                if pending > 1:
-                    body = f"{body}（另有 {pending - 1} 项）"
-                _tray_balloon("等待确认", body, "approval", ("approval", None))
+                if not dnd:
+                    body = (titles[0] if titles else "pi 需要你的确认")
+                    if pending > 1:
+                        body = f"{body}（另有 {pending - 1} 项）"
+                    _tray_balloon("等待确认", body, "approval", ("approval", None))
             elif pending == 0:
                 last_approval_sig = ""
 
@@ -931,7 +1081,9 @@ def _tray_poll_loop() -> None:
                 if last_run and last_run[0] == run_id and last_run[1] in ("running", "waiting", "retrying") \
                         and run_status in ("done", "failed", "aborted", "interrupted"):
                     prompt = str((run or {}).get("promptPreview") or "").replace("\n", " ")[:120]
-                    if run_status == "done":
+                    if dnd:
+                        pass
+                    elif run_status == "done":
                         _tray_balloon("任务完成", prompt or "pi 已完成本轮任务", "info", ("run", session))
                     elif run_status == "aborted":
                         _tray_balloon("任务已中止", prompt, "info", ("run", session))
@@ -1058,7 +1210,7 @@ def main():
 
     def on_shown():
         log(f"窗口已显示（{time.time() - BOOT_AT:.1f}s）")
-        dark_titlebar(win)
+        set_titlebar_theme(win, True)
         threading.Thread(target=late_icon, daemon=True).start()
         start_tray(win)
 

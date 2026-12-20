@@ -1,5 +1,8 @@
 {
   "ttl": 20,
+  "speed": 1.0,
+  "gazeRadius": 520,
+  "dndUntil": 0,
   "states": {
     "idle":            { "fps": 4,  "hold": 0,   "pingpong": true,  "bubble": "我在待机哦～" },
     "running":         { "fps": 12, "hold": 0,   "pingpong": false, "bubble": "正在努力干活…" },

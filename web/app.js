@@ -29,6 +29,10 @@ const S = {
   sessions: [],
   activePath: null,
   petRunning: false,
+  petConfig: null,
+  petSkinFrames: null,
+  balance: null,
+  petGazeTimer: 0,
   skinSelected: null,
   skinState: null,
   retry: 0,
@@ -140,8 +144,12 @@ function toast(text, isErr = false, opts = {}) {
   if (!t) return;
   t.innerHTML = "";
   t.className = "toast show" + (isErr ? " err" : "") + (opts.action ? " has-action" : "");
+  const raw = String(text ?? "").replace(/\s+/g, " ").trim();
+  const chars = Array.from(raw);
+  const shown = chars.length > 20 ? chars.slice(0, 19).join("") + "…" : raw;
   const span = document.createElement("span");
-  span.textContent = text;
+  span.textContent = shown;
+  t.title = raw; // 悬停可看完整内容
   t.appendChild(span);
   if (opts.action) {
     const b = document.createElement("button");
@@ -193,6 +201,7 @@ function ensureNotificationPermission() {
 }
 
 function showSystemNotification({ key, title, body, tag, onClick }) {
+  if (isPetDndActive()) return;
   if (key) {
     if (S.notifiedKeys.has(key)) return;
     S.notifiedKeys.add(key);
@@ -275,6 +284,29 @@ function refreshAvatarsDom() {
   }
 }
 
+function pushShellTitlebar() {
+  try {
+    const dark = document.documentElement.dataset.theme === "dark";
+    const bodyStyle = getComputedStyle(document.body);
+    const bg = bodyStyle.backgroundColor;
+    const fg = bodyStyle.color;
+    let border = "";
+    try {
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;color:var(--border)";
+      document.body.appendChild(probe);
+      border = getComputedStyle(probe).color;
+      probe.remove();
+    } catch {}
+    fetch("/api/ui/theme", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dark: !!dark, bg, fg, border }),
+    }).catch(() => {});
+    return true;
+  } catch { return false; }
+}
+
 function applySettings(st) {
   S.settings = st;
   // URL 参数优先级最高（截图/调试用）
@@ -311,6 +343,7 @@ function applySettings(st) {
   document.documentElement.style.setProperty("--fp-w", (st.ui.filePanelWidth || 420) + "px");
   $("sidebar").classList.toggle("collapsed", !!st.ui.sidebarCollapsed);
   syncThemeToggle();
+  pushShellTitlebar();
 }
 
 async function patchSettings(patch) {
@@ -4194,10 +4227,10 @@ function reconcileApprovalCards(wb) {
   }
 }
 
-function focusSessionForNotification(sessionFile) {
+async function focusSessionForNotification(sessionFile) {
   try { window.focus(); } catch {}
   if (sessionFile && sessionFile !== S.activePath) {
-    openSession(sessionFile).catch(() => {});
+    await openSession(sessionFile).catch(() => {});
   } else {
     scrollBottom(true);
   }
@@ -4319,8 +4352,173 @@ const PET_LABEL = {
   review: "思考中", waiting: "等你确认", failed: "出错了", waving: "打招呼", jumping: "蹦跶",
 };
 
+function isPetDndActive() {
+  return (S.petConfig?.dndUntil || 0) > Date.now();
+}
+
+function applyPetConfig(cfg) {
+  if (!cfg) return;
+  S.petConfig = cfg;
+  const r = Math.max(0, Math.min(1200, Math.round(Number(cfg.gazeRadius) || 0)));
+  if ($("petGazeOn")) $("petGazeOn").checked = r > 0;
+  if ($("petGazeRadius")) $("petGazeRadius").value = r;
+  if ($("petGazeOut")) $("petGazeOut").textContent = r > 0 ? `${r} px` : "关闭";
+  const speed = Number(cfg.speed) || 1;
+  if ($("petSpeedSeg")) {
+    for (const b of $("petSpeedSeg").querySelectorAll("button")) b.classList.toggle("active", Math.abs(Number(b.dataset.v) - speed) < 0.01);
+  }
+  const dndOn = (cfg.dndUntil || 0) > Date.now();
+  if ($("petDndSeg")) {
+    for (const b of $("petDndSeg").querySelectorAll("button")) b.classList.toggle("active", b.dataset.v === "0" ? !dndOn : false);
+  }
+  if ($("petDndHint")) {
+    $("petDndHint").textContent = dndOn
+      ? `勿扰中，至 ${new Date(cfg.dndUntil).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`
+      : "未开启";
+  }
+}
+
+const PET_PREVIEW_STATES = ["idle", "running", "running-right", "running-left", "review", "waiting", "failed", "waving", "jumping"];
+const PET_PREVIEW_LABEL = { idle: "待机", running: "干活", "running-right": "右跑", "running-left": "左跑", review: "思考", waiting: "等待", failed: "出错", waving: "挥手", jumping: "蹦跶" };
+
+function renderPetPreview() {
+  const box = $("petPreviewGrid");
+  if (!box) return;
+  const frames = S.petSkinFrames?.states || null;
+  const missing = [];
+  box.innerHTML = "";
+  for (const st of PET_PREVIEW_STATES) {
+    const has = frames ? !!frames[st] : true;
+    if (!has) missing.push(PET_PREVIEW_LABEL[st] || st);
+    const b = el("button", "pet-preview-btn" + (has ? "" : " missing"), PET_PREVIEW_LABEL[st] || st);
+    b.type = "button";
+    b.title = has ? `预览动作：${st}` : `当前皮肤缺 ${st} 帧，预览会回落到待机`;
+    b.onclick = async () => {
+      try {
+        await api("/api/pet/preview", { method: "POST", body: { state: st } });
+        toast(`预览：${PET_PREVIEW_LABEL[st] || st}`);
+      } catch (e) { toast(e.message, true); }
+    };
+    box.appendChild(b);
+  }
+  if ($("petPreviewHint")) {
+    $("petPreviewHint").textContent = missing.length
+      ? `当前皮肤缺帧：${missing.join("、")}（点击预览会回落到待机）`
+      : `共 ${PET_PREVIEW_STATES.length} 个动作，点击即可在桌宠上播放并显示默认气泡`;
+  }
+}
+
+function buildBalanceProvider(p, idx) {
+  const row = el("div", "bal-provider");
+  const srcIdx = p?._index ?? idx;
+  row.dataset.srcIdx = Number.isFinite(Number(srcIdx)) && Number(srcIdx) >= 0 ? String(srcIdx) : "";
+  row.dataset.keepKey = p?.hasApiKey ? "1" : "";
+  const type = p?.type === "json" ? "json" : "deepseek";
+  const keyPh = p?.hasApiKey ? (p.apiKeyMasked || "已保存（留空不修改）") : "填写 API 密钥";
+  row.innerHTML = `
+    <div class="bal-provider-head">
+      <input class="text-input bal-name" data-f="name" type="text" maxlength="40" placeholder="供应商名称" value="${esc(p?.name || "")}">
+      <select class="mini-select" data-f="type">
+        <option value="deepseek">DeepSeek</option>
+        <option value="json">JSON 接口</option>
+      </select>
+      <label class="bal-field bal-inline"><input type="checkbox" data-f="disabled" ${p?.disabled ? "checked" : ""}><span>停用</span></label>
+      <button class="btn ghost" type="button" data-act="remove">删除</button>
+    </div>
+    <div class="bal-grid">
+      <label class="bal-field wide"><span>API 密钥</span><input data-f="apiKey" type="password" autocomplete="new-password" placeholder="${esc(keyPh)}" value=""></label>
+      <label class="bal-field wide" data-for="deepseek"><span>Base URL</span><input data-f="baseUrl" type="text" value="${esc(p?.baseUrl || "https://api.deepseek.com")}"></label>
+      <label class="bal-field wide" data-for="json"><span>余额接口 URL</span><input data-f="url" type="text" placeholder="https://example.com/api/user/self" value="${esc(p?.url || "")}"></label>
+      <label class="bal-field" data-for="json"><span>余额字段路径</span><input data-f="amountPath" type="text" placeholder="data.balance" value="${esc(p?.amountPath || "")}"></label>
+      <label class="bal-field" data-for="json"><span>单位</span><input data-f="unit" type="text" placeholder="元" value="${esc(p?.unit || "")}"></label>
+    </div>
+    <details class="bal-adv" data-for="json">
+      <summary>高级选项</summary>
+      <div class="bal-grid">
+        <label class="bal-field"><span>币种字段路径</span><input data-f="currencyPath" type="text" placeholder="data.currency" value="${esc(p?.currencyPath || "")}"></label>
+        <label class="bal-field"><span>换算倍率 (scale)</span><input data-f="scale" type="text" placeholder="1" value="${esc(p?.scale ?? 1)}"></label>
+        <label class="bal-field"><span>显示标签</span><input data-f="label" type="text" placeholder="余额" value="${esc(p?.label || "")}"></label>
+        <label class="bal-field"><span>额外展示路径</span><input data-f="extraPath" type="text" placeholder="（可选）" value="${esc(p?.extraPath || "")}"></label>
+        <label class="bal-field"><span>鉴权 Header</span><input data-f="authHeader" type="text" placeholder="Authorization" value="${esc(p?.authHeader || "")}"></label>
+        <label class="bal-field"><span>鉴权前缀</span><input data-f="authPrefix" type="text" placeholder="Bearer " value="${esc(p?.authPrefix || "")}"></label>
+      </div>
+    </details>`;
+  const typeSel = row.querySelector('[data-f="type"]');
+  typeSel.value = type;
+  const syncType = () => {
+    const t = typeSel.value;
+    for (const n of row.querySelectorAll("[data-for]")) n.hidden = n.dataset.for !== t;
+  };
+  typeSel.onchange = syncType;
+  syncType();
+  row.querySelector('[data-act="remove"]').onclick = () => {
+    row.remove();
+    if (!$("balForm").querySelector(".bal-provider")) $("balForm").innerHTML = '<div class="bal-empty">还没有配置余额供应商。</div>';
+  };
+  return row;
+}
+
+function renderBalanceForm() {
+  const box = $("balForm");
+  if (!box) return;
+  const data = S.balance || { providers: [] };
+  if ($("balPath")) $("balPath").textContent = data.path || "";
+  box.innerHTML = "";
+  const list = data.providers || [];
+  if (!list.length) box.innerHTML = '<div class="bal-empty">还没有配置余额供应商。</div>';
+  list.forEach((p, i) => box.appendChild(buildBalanceProvider(p, i)));
+  if ($("balHint")) {
+    $("balHint").textContent = list.length
+      ? "密钥只显示掩码；留空表示不修改已保存的密钥。保存后点桌宠立即生效。"
+      : "支持 DeepSeek 与任意返回 JSON 的余额接口。";
+  }
+}
+
+function collectBalanceProviders() {
+  const rows = [...$("balForm").querySelectorAll(".bal-provider")];
+  return rows.map((row) => {
+    const val = (f) => row.querySelector(`[data-f="${f}"]`)?.value ?? "";
+    const rawIdx = row.dataset.srcIdx;
+    const orig = rawIdx === "" ? undefined : Number(rawIdx);
+    const typedKey = val("apiKey").trim();
+    const p = {
+      name: val("name").trim(),
+      type: row.querySelector('[data-f="type"]').value,
+      disabled: !!row.querySelector('[data-f="disabled"]')?.checked,
+      apiKey: typedKey,
+      keepKey: row.dataset.keepKey === "1" && !typedKey,
+    };
+    if (orig !== undefined && Number.isFinite(orig) && orig >= 0) p.originalIndex = orig;
+    if (p.type === "json") {
+      p.url = val("url").trim();
+      p.amountPath = val("amountPath").trim();
+      p.currencyPath = val("currencyPath").trim();
+      p.scale = val("scale").trim();
+      p.unit = val("unit").trim();
+      p.label = val("label").trim();
+      p.authHeader = val("authHeader").trim();
+      p.authPrefix = val("authPrefix").trim();
+      p.extraPath = val("extraPath").trim();
+    } else {
+      p.baseUrl = val("baseUrl").trim();
+    }
+    return p;
+  });
+}
+
+async function loadPetSettings() {
+  try { const c = await api("/api/pet/config"); applyPetConfig(c.config || c); } catch {}
+  try { S.balance = await api("/api/pet/balance"); renderBalanceForm(); } catch (e) { if ($("balHint")) $("balHint").textContent = "读取余额配置失败：" + e.message; }
+  const cur = S.skinState?.current || S.skinSelected;
+  if (cur) {
+    try { S.petSkinFrames = await api(`/api/pet/skin/${encodeURIComponent(cur)}`); } catch { S.petSkinFrames = null; }
+  }
+  renderPetPreview();
+}
+
 function applyPet(p) {
   if (!p) return;
+  if (p.config) applyPetConfig(p.config);
   // running 为 null 表示后端还没查过（避免首屏等 PowerShell 的 2-5 秒）
   if (typeof p.running === "boolean") {
     S.petRunning = p.running;
@@ -4338,8 +4536,15 @@ function applyPet(p) {
   }
 
   if (Array.isArray(p.list)) {
+    const prevCur = S.skinState?.current;
     S.skinState = p;
     renderSkinSelect();
+    if (prevCur !== p.current) {
+      S.petSkinFrames = null;
+      const cur = p.current;
+      if (cur) api(`/api/pet/skin/${encodeURIComponent(cur)}`).then((f) => { S.petSkinFrames = f; renderPetPreview(); }).catch(() => renderPetPreview());
+      else renderPetPreview();
+    }
   }
 }
 
@@ -4852,6 +5057,15 @@ function connectWs() {
     else if (msg.type === "workbench-event") {
       if (msg.data?.kind === "change" && S.fpTab === "changes") scheduleChangesRefresh(160);
     }
+    else if (msg.type === "ui-action") {
+      const act = msg.data || {};
+      try {
+        if (act.kind === "approval") window.__openApprovalCenter?.(act.targetId || null);
+        else if (act.kind === "settings") window.__openPetSettings?.();
+        else if (act.kind === "error") window.__focusError?.();
+        else if (act.kind === "workbench") { try { window.focus(); } catch {} }
+      } catch {}
+    }
     else if (msg.type === "title") scheduleLoadSessions();
     else if (msg.type === "sessions-meta") scheduleLoadSessions(220);
     else if (msg.type === "workspace") {
@@ -4937,7 +5151,8 @@ function renderThemeSelect() {
       </button>`;
     })
     .join("");
-  // 默认配色不能重命名/删除，内置不能删除
+  // 默认配色没有素材可编辑/重命名/删除；内置主题可编辑/重命名但不能删
+  if ($("themeEdit")) $("themeEdit").disabled = !cur.id;
   $("themeRename").disabled = !cur.id;
   $("themeDelete").disabled = !cur.id || !!cur.builtin;
 }
@@ -5063,7 +5278,7 @@ async function deleteThemeWithConfirm(btn, id) {
 }
 
 // ---- 自定义主题向导 ----
-const TD = { piAvatar: "", meAvatar: "", bg: "", palette: null };
+const TD = { piAvatar: "", meAvatar: "", bg: "", palette: null, editing: null };
 
 /** 从背景图取主色相（和服务端只存 hue/sat 的约定一致） */
 function themePaletteOf(dataUrl) {
@@ -5108,25 +5323,31 @@ function themePaletteOf(dataUrl) {
 
 const PICK_META = { piAvatar: ["pickPi", "pi 头像"], meAvatar: ["pickMe", "我的头像"], bg: ["pickBg", "背景图"] };
 
-function tdReset() {
+function tdReset(theme = null) {
   TD.piAvatar = TD.meAvatar = TD.bg = "";
-  TD.palette = null;
+  TD.palette = theme ? { hue: theme.hue, sat: theme.sat } : null;
+  TD.editing = theme || null;
   for (const [k, [boxId, label]] of Object.entries(PICK_META)) {
     const box = $(boxId);
-    box.innerHTML = `<span>${label}</span>`;
-    box.classList.remove("avatar");
+    const url = theme ? (k === "bg" ? theme.bgImage : theme[k]) : "";
+    box.innerHTML = url ? `<img src="${esc(url)}" alt="${esc(label)}">` : `<span>${esc(label)}</span>`;
+    box.classList.toggle("avatar", k !== "bg" && !!url);
   }
-  // 序号由服务端定，这里只给个提示用的预估值
-  const next = Math.max(2, ...(S.themes?.list || []).map((t) => Number(t.seq) || 0)) + 1;
-  $("themeName").value = "";
+  // 初始名字基于现有主题数 + 1（如已有 4 套 -> 自定义主题5）
+  const next = (S.themes?.list || []).length + 1;
+  $("themeModalTitle").textContent = theme ? "编辑主题" : "新建自定义主题";
+  $("themeModalSave").textContent = theme ? "保存修改" : "保存并套用";
+  $("themeName").value = theme ? (theme.name || "") : "";
   $("themeName").placeholder = `自定义主题${next}`;
-  $("themeModalHint").textContent = "";
+  $("themeModalHint").textContent = theme ? "可只替换其中一张图片，未更换的素材保持不变" : "";
+  for (const b of document.querySelectorAll("[data-pick]")) b.textContent = theme ? "更换图片" : "选择图片";
 }
 
-function openThemeModal() {
-  tdReset();
+function openThemeModal(theme = null) {
+  tdReset(theme);
   openModalFocus($("themeModal"), $("themeName"));
   $("themeName").focus();
+  if (theme) try { $("themeName").select(); } catch {}
 }
 
 function pickThemeImage(kind) {
@@ -5162,6 +5383,41 @@ function pickThemeImage(kind) {
 }
 
 async function saveTheme() {
+  const editing = TD.editing;
+  if (editing) {
+    const body = {};
+    const name = $("themeName").value.trim();
+    if (name && name !== editing.name) body.name = name;
+    if (TD.piAvatar) body.piAvatar = TD.piAvatar;
+    if (TD.meAvatar) body.meAvatar = TD.meAvatar;
+    if (TD.bg) {
+      body.bg = TD.bg;
+      const pal = TD.palette || (await themePaletteOf(TD.bg).catch(() => ({ hue: editing.hue, sat: editing.sat })));
+      body.hue = pal.hue;
+      body.sat = pal.sat;
+    }
+    if (!Object.keys(body).length) { closeModalFocus($("themeModal")); return; }
+    $("themeModalSave").disabled = true;
+    $("themeModalHint").textContent = "正在保存修改…";
+    try {
+      const r = await api(`/api/themes/${encodeURIComponent(editing.id)}/update`, { method: "POST", body });
+      S.themes = { active: r.active, list: r.list };
+      closeModalFocus($("themeModal"));
+      const st = await api("/api/settings");
+      S.settings = st.settings;
+      applySettings(st.settings);
+      renderThemeSelect();
+      refreshAvatarsDom();
+      loadSettingsIntoUi();
+      toast(`主题「${r.theme.name}」已更新`);
+    } catch (e) {
+      $("themeModalHint").textContent = e.message;
+      toast(e.message, true);
+    } finally {
+      $("themeModalSave").disabled = false;
+    }
+    return;
+  }
   if (!TD.piAvatar) return toast("先选 pi 头像", true);
   if (!TD.meAvatar) return toast("先选我的头像", true);
   if (!TD.bg) return toast("先选背景图", true);
@@ -5193,7 +5449,12 @@ async function saveTheme() {
 }
 
 function bindThemeEvents() {
-  $("themeNew").onclick = openThemeModal;
+  $("themeNew").onclick = () => openThemeModal(null);
+  $("themeEdit").onclick = () => {
+    const t = activeTheme();
+    if (!t) return toast("默认配色没有素材可编辑，先选一个主题或新建一个", true);
+    openThemeModal(t);
+  };
   $("themeOpenDir").onclick = async () => {
     try {
       const r = await api("/api/themes/open", { method: "POST", body: {} });
@@ -5355,6 +5616,67 @@ function bindSettingsEvents() {
   $("showTools").onchange = (e) => patchSettings({ chat: { showTools: e.target.checked } });
   $("petAutoStart").onchange = (e) => patchSettings({ pet: { autoStart: e.target.checked } });
 
+  $("petResetPos").onclick = async () => {
+    try { await api("/api/pet/reset-pos", { method: "POST", body: {} }); toast("桌宠位置已重置"); }
+    catch (e) { toast(e.message, true); }
+  };
+  $("petGazeRadius").oninput = (e) => {
+    const v = Number(e.target.value) || 0;
+    if ($("petGazeOut")) $("petGazeOut").textContent = v > 0 ? `${v} px` : "关闭";
+  };
+  const savePetCfg = async (patch) => {
+    try {
+      const r = await api("/api/pet/config", { method: "POST", body: patch });
+      applyPetConfig(r.config);
+      toast("桌宠设置已应用");
+    } catch (e) { toast(e.message, true); }
+  };
+  $("petGazeOn").onchange = (e) => {
+    const on = e.target.checked;
+    const cur = Number($("petGazeRadius").value) || 0;
+    const r = on ? (cur > 0 ? cur : 520) : 0;
+    $("petGazeRadius").value = r;
+    savePetCfg({ gazeRadius: r });
+  };
+  $("petGazeRadius").onchange = (e) => {
+    const v = Math.max(0, Number(e.target.value) || 0);
+    $("petGazeOn").checked = v > 0;
+    savePetCfg({ gazeRadius: v });
+  };
+  for (const b of $("petSpeedSeg").querySelectorAll("button")) {
+    b.onclick = () => savePetCfg({ speed: Number(b.dataset.v) });
+  }
+  for (const b of $("petDndSeg").querySelectorAll("button")) {
+    b.onclick = () => {
+      const mins = Number(b.dataset.v) || 0;
+      const until = mins > 0 ? Date.now() + mins * 60000 : 0;
+      savePetCfg({ dndUntil: until }).then(() => {
+        for (const x of $("petDndSeg").querySelectorAll("button")) x.classList.toggle("active", x === b);
+      });
+    };
+  }
+  $("balAdd").onclick = () => {
+    const box = $("balForm");
+    const empty = box.querySelector(".bal-empty");
+    if (empty) empty.remove();
+    box.appendChild(buildBalanceProvider({ name: "", type: "deepseek", baseUrl: "https://api.deepseek.com", disabled: false, hasApiKey: false, apiKeyMasked: "" }, -1));
+  };
+  $("balSave").onclick = async () => {
+    const providers = collectBalanceProviders();
+    if (!providers.length && !confirm("没有供应商，保存后余额查询将不可用，继续吗？")) return;
+    $("balSave").disabled = true;
+    try {
+      S.balance = await api("/api/pet/balance", { method: "POST", body: { providers } });
+      renderBalanceForm();
+      toast("余额配置已保存");
+    } catch (e) { toast(e.message, true); }
+    finally { $("balSave").disabled = false; }
+  };
+  $("balOpenFile").onclick = async () => {
+    try { await api("/api/pet/balance/open", { method: "POST", body: {} }); toast("已打开 balance.json"); }
+    catch (e) { toast(e.message, true); }
+  };
+
   bindThemeEvents();
 
   $("petToggle2").onclick = () => petToggle(!S.petRunning);
@@ -5448,6 +5770,7 @@ function bindSettingsEvents() {
     b.onclick = () => {
       for (const x of document.querySelectorAll(".snav[data-tab]")) x.classList.toggle("active", x === b);
       for (const s of document.querySelectorAll(".stab")) s.hidden = s.dataset.tab !== b.dataset.tab;
+      if (b.dataset.tab === "pet") loadPetSettings().catch(() => {});
     };
   }
   $("settingsClose").onclick = closeSettings;
@@ -5798,10 +6121,29 @@ function bind() {
     }
   });
 
-  // 供 Windows 壳的托盘/原生通知点击时调用
+  // 首次进入 / 壳就绪后补报一次页面计算色，确保壳标题栏与当前主题一致
+  setTimeout(() => pushShellTitlebar(), 600);
+
+  // 供 Windows 壳的托盘/原生通知/桌宠菜单点击时调用
   window.__openApprovalCenter = (id = null) => openApprovalCenter(id).catch(() => {});
   window.__focusFromNotification = (sessionFile = null) => focusSessionForNotification(sessionFile);
   window.__refreshWorkbench = () => refreshSnapshot().catch(() => {});
+  window.__openPetSettings = () => {
+    openSettings();
+    document.querySelector('.snav[data-tab="pet"]')?.click();
+  };
+  window.__focusWorkbench = () => { try { window.focus(); } catch {} };
+  window.__focusError = async (sessionFile = null) => {
+    await focusSessionForNotification(sessionFile);
+    setTimeout(() => {
+      const nodes = [...document.querySelectorAll(".msg.assistant, .ui-card, .msg.user")];
+      const hit = [...nodes].reverse().find((n) => /出错|失败|error|Error|异常/.test(n.textContent || ""));
+      if (!hit) return;
+      try { hit.scrollIntoView({ block: "center", behavior: "smooth" }); } catch {}
+      hit.classList.add("focus-flash");
+      setTimeout(() => hit.classList.remove("focus-flash"), 1400);
+    }, 260);
+  };
 
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
     if (S.settings?.theme === "system") applySettings(S.settings);
@@ -5859,4 +6201,18 @@ function bind() {
   } else {
     petRefresh();
   }
+
+  // 桌宠菜单在浏览器兜底打开时的定位参数
+  try {
+    const qs = new URLSearchParams(location.search);
+    if (qs.get("pet") === "settings") setTimeout(() => window.__openPetSettings?.(), 300);
+    if (qs.get("approval")) {
+      const want = qs.get("approval");
+      setTimeout(() => {
+        const id = want === "all" ? (S.wb?.approvals?.pending?.[0]?.id ?? null) : want;
+        window.__openApprovalCenter?.(id);
+      }, 500);
+    }
+    if (qs.get("focus") === "error") setTimeout(() => window.__focusError?.(), 500);
+  } catch {}
 })();

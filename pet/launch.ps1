@@ -40,8 +40,15 @@ function Warn([string]$t) { Write-Host '   [!!] ' -NoNewline -ForegroundColor Ye
 function Fail([string]$t) { Write-Host '   [xx] ' -NoNewline -ForegroundColor Red;      Write-Host $t -ForegroundColor Red }
 
 function Get-PetProcesses {
+  # 只收自己这个（standalone / 该 StateDir）的桌宠，别误杀 pi-desktop 的正式/测试桌宠
   @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -match 'pet\.ps1' })
+    Where-Object {
+      $cl = $_.CommandLine
+      if (-not $cl -or $cl -notmatch 'pet\.ps1') { return $false }
+      if ($cl -match '-InstanceId\s+["'']?standalone') { return $true }
+      if ($cl -match '-StateDir\s+') { return $cl.Contains($StateDir) }
+      return $false
+    })
 }
 
 function Stop-OldPet {
@@ -55,7 +62,8 @@ function Start-Pet {
   Remove-Item $quitFile -Force -ErrorAction SilentlyContinue
   # -NoNewWindow: 与启动器共用同一个控制台（不会再弹一个 PowerShell/终端窗口）
   $petArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $petFile,
-               '-StateDir', $StateDir, '-ParentPid', "$PID", '-QuitFile', $quitFile)
+               '-StateDir', $StateDir, '-InstanceId', 'standalone',
+               '-ParentPid', "$PID", '-QuitFile', $quitFile)
   $script:petProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $petArgs -NoNewWindow -PassThru
   Start-Sleep -Milliseconds 800
   if ($script:petProc.HasExited) { Fail "桌宠启动失败（退出码 $($script:petProc.ExitCode)）"; return $false }

@@ -84,7 +84,8 @@ export function syncBuiltin() {
 }
 
 function publicTheme(m) {
-  const q = (f) => (f ? `/api/theme-asset/${encodeURIComponent(m.id)}/${encodeURIComponent(f)}` : "");
+  const rev = encodeURIComponent(String(m.rev || m.seq || ""));
+  const q = (f) => (f ? `/api/theme-asset/${encodeURIComponent(m.id)}/${encodeURIComponent(f)}?v=${rev}` : "");
   return {
     id: m.id,
     name: m.name || m.id,
@@ -154,6 +155,17 @@ function cleanName(name, fallback) {
   return s || fallback;
 }
 
+function existingThemeCount() {
+  let n = 0;
+  try {
+    for (const d of readdirSync(DIR, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      if (readMeta(d.name)) n++;
+    }
+  } catch {}
+  return n;
+}
+
 /** 新建自定义主题（三张图都以副本保存） */
 export function importTheme({ name, piAvatar, meAvatar, bg, hue, sat } = {}) {
   // 先校验三张图，校验不过不占序号、也不建目录
@@ -162,6 +174,8 @@ export function importTheme({ name, piAvatar, meAvatar, bg, hue, sat } = {}) {
   const back = decodeImage(bg, MAX_BG, "背景图");
 
   mkdirSync(DIR, { recursive: true });
+  syncBuiltin();
+  const defaultName = `自定义主题${existingThemeCount() + 1}`;
   const seq = nextSeq();
   const id = `custom-${Date.now().toString(36)}`;
   const dir = join(DIR, id);
@@ -180,16 +194,54 @@ export function importTheme({ name, piAvatar, meAvatar, bg, hue, sat } = {}) {
   const s = Number(sat);
   const meta = {
     id,
-    name: cleanName(name, `自定义主题${seq}`),
+    name: cleanName(name, defaultName),
     seq,
     builtin: false,
     hue: Number.isFinite(h) ? Math.round(((h % 360) + 360) % 360) : 220,
     sat: Number.isFinite(s) ? Math.min(60, Math.max(8, Math.round(s))) : 32,
     bgOpacity: 0.25,
+    rev: Date.now().toString(36),
     ...files,
   };
   writeMeta(id, meta);
   return publicTheme(meta);
+}
+
+/** 编辑已有主题：可只替换其中一部分素材 / 改名字 / 重新适配色相 */
+export function updateTheme(id, payload = {}) {
+  const m = readMeta(id);
+  if (!m) throw new Error("主题不存在");
+  const next = { ...m };
+  const dir = dirOf(m.id);
+  const seq = Number(m.seq) || 1;
+  const replace = (field, dataUrl, maxBytes, label, prefix) => {
+    if (dataUrl === undefined || dataUrl === null || dataUrl === "") return;
+    const img = decodeImage(dataUrl, maxBytes, label);
+    const file = `${prefix}-${pad2(seq)}.${img.ext}`;
+    const old = m[field];
+    if (old && old !== file) { try { rmSync(join(dir, old), { force: true }); } catch {} }
+    writeFileSync(join(dir, file), img.buf);
+    next[field] = file;
+  };
+  replace("piAvatar", payload.piAvatar, MAX_AVATAR, "pi 头像", "pi-avatar");
+  replace("meAvatar", payload.meAvatar, MAX_AVATAR, "我的头像", "me-avatar");
+  replace("bgImage", payload.bg, MAX_BG, "背景图", "bg");
+  if (payload.name !== undefined) next.name = cleanName(payload.name, m.name);
+  if (payload.hue !== undefined) {
+    const h = Number(payload.hue);
+    if (Number.isFinite(h)) next.hue = Math.round(((h % 360) + 360) % 360);
+  }
+  if (payload.sat !== undefined) {
+    const s = Number(payload.sat);
+    if (Number.isFinite(s)) next.sat = Math.min(60, Math.max(8, Math.round(s)));
+  }
+  if (payload.bgOpacity !== undefined) {
+    const o = Number(payload.bgOpacity);
+    if (Number.isFinite(o)) next.bgOpacity = Math.min(1, Math.max(0.06, o));
+  }
+  next.rev = Date.now().toString(36);
+  writeMeta(m.id, next);
+  return publicTheme(next);
 }
 
 export function renameTheme(id, name) {

@@ -7,26 +7,129 @@
  *  3. 皮肤 —— 读写 skins.json（桌宠启动时加载，换肤需重启）
  */
 import { spawn, execFile } from "node:child_process";
-import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, rmSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, rmSync, mkdirSync, renameSync, statSync, copyFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import sharp from "sharp";
 
 const IS_WSL = existsSync("/mnt/c/Windows");
 const PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 const PS_WIN = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const DEFAULT_SHARED_DIR = "/mnt/d/pi-project/pi-desktop/pet";
+const DEFAULT_PORT = 8900;
 
-const STATE_DIR_WSL = process.env.PI_PET_DIR || "/mnt/d/pi-project/pi-desktop/pet";
-const STATE_DIR_WIN = STATE_DIR_WSL
-  .replace(/^\/mnt\/([a-z])\/(.*)$/, (_m, d, rest) => `${d.toUpperCase()}:\\${rest.replace(/\//g, "\\")}`);
-const petScriptWin = `${STATE_DIR_WIN}\\pet.ps1`;
+const toWinPath = (p) => String(p).replace(
+  /^\/mnt\/([a-z])\/(.*)$/,
+  (_m, d, rest) => `${d.toUpperCase()}:\\${rest.replace(/\//g, "\\")}`
+);
 
-const stateFile = join(STATE_DIR_WSL, "state.json");
-export const PET_STATE_FILE = stateFile;
-const eventsFile = join(STATE_DIR_WSL, "pet.events.jsonl");
-const skinFile = join(STATE_DIR_WSL, "skins.json");
-const quitFile = join(STATE_DIR_WSL, "quit.flag");
-const shellPidFile = join(STATE_DIR_WSL, "shell.pid");
-const skinsDir = join(STATE_DIR_WSL, "skins");
+// 共享资源目录（皮肤库 / balance.json / pet.ps1 脚本本体）
+let SHARED_DIR_WSL = process.env.PI_PET_SHARED_DIR || process.env.PI_PET_DIR || DEFAULT_SHARED_DIR;
+// 每个后端实例独立的运行目录（events / actions / config / state / pos / quit.flag / skins.json / shell.pid）
+let STATE_DIR_WSL = process.env.PI_PET_DIR || SHARED_DIR_WSL;
+let SHARED_DIR_WIN = "";
+let STATE_DIR_WIN = "";
+let petScriptWsl = "";
+let petScriptWin = "";
+let instanceId = "prod";
+let defaultPosOffsetX = 0;
+
+let stateFile = "";
+export let PET_STATE_FILE = "";
+export let PET_STATE_DIR = "";
+let eventsFile = "";
+let actionsFile = "";
+let posFile = "";
+let configFile = "";
+let balanceFile = "";
+let balanceExampleFile = "";
+let skinFile = "";
+let quitFile = "";
+let shellPidFile = "";
+let skinsDir = "";
+
+// 是否在运行（按实例匹配，先声明供 configure 重置）
+let runningCache = { at: 0, value: false };
+let actionsOffset = 0;
+
+function applyPetPaths() {
+  SHARED_DIR_WSL = String(SHARED_DIR_WSL || DEFAULT_SHARED_DIR).replace(/\/+$/, "");
+  STATE_DIR_WSL = String(STATE_DIR_WSL || SHARED_DIR_WSL).replace(/\/+$/, "");
+  SHARED_DIR_WIN = toWinPath(SHARED_DIR_WSL);
+  STATE_DIR_WIN = toWinPath(STATE_DIR_WSL);
+  petScriptWsl = join(SHARED_DIR_WSL, "pet.ps1");
+  petScriptWin = `${SHARED_DIR_WIN}\\pet.ps1`;
+  stateFile = join(STATE_DIR_WSL, "state.json");
+  PET_STATE_FILE = stateFile;
+  PET_STATE_DIR = STATE_DIR_WSL;
+  eventsFile = join(STATE_DIR_WSL, "pet.events.jsonl");
+  actionsFile = join(STATE_DIR_WSL, "pet.actions.jsonl");
+  posFile = join(STATE_DIR_WSL, "pet-pos.json");
+  configFile = join(STATE_DIR_WSL, "pet.config.json");
+  balanceFile = join(SHARED_DIR_WSL, "balance.json");
+  balanceExampleFile = join(SHARED_DIR_WSL, "balance.example.json");
+  skinFile = join(STATE_DIR_WSL, "skins.json");
+  quitFile = join(STATE_DIR_WSL, "quit.flag");
+  shellPidFile = join(STATE_DIR_WSL, "shell.pid");
+  skinsDir = join(SHARED_DIR_WSL, "skins");
+}
+applyPetPaths();
+
+/**
+ * 按后端端口配置独立桌宠通道：
+ *  - 8900 正式实例：继续用共享目录 D:\pi-project\pi-desktop\pet（兼容已有皮肤/位置/配置）
+ *  - 其它端口（如 8898 调试实例）：独立运行目录 pet-<port>，皮肤/余额共享，状态/位置/事件/动作/退出标记完全隔离
+ *  - PI_PET_DIR 显式覆盖时优先（测试用）
+ */
+export function configurePetChannel({ port = DEFAULT_PORT, sharedDir = "", stateDir = "", id = "" } = {}) {
+  const p = Number(port) || DEFAULT_PORT;
+  const shared = sharedDir || process.env.PI_PET_SHARED_DIR || process.env.PI_PET_DIR || DEFAULT_SHARED_DIR;
+  SHARED_DIR_WSL = shared;
+  if (stateDir) STATE_DIR_WSL = stateDir;
+  else if (process.env.PI_PET_DIR) STATE_DIR_WSL = process.env.PI_PET_DIR;
+  else if (p === DEFAULT_PORT) STATE_DIR_WSL = shared;
+  else STATE_DIR_WSL = `${String(shared).replace(/\/+$/, "")}-${p}`;
+  instanceId = id || (p === DEFAULT_PORT ? "prod" : `port-${p}`);
+  defaultPosOffsetX = p === DEFAULT_PORT ? 0 : -220;
+  applyPetPaths();
+  runningCache = { at: 0, value: false };
+  shellPidCache = { raw: "", at: 0, pid: 0 };
+  actionsOffset = 0;
+  try {
+    mkdirSync(STATE_DIR_WSL, { recursive: true });
+    if (STATE_DIR_WSL !== SHARED_DIR_WSL) {
+      // 独立实例首次创建：继承一份配置/当前皮肤，状态与位置不继承（避免两只桌宠重叠/串状态）
+      for (const f of ["pet.config.json", "skins.json"]) {
+        const from = join(SHARED_DIR_WSL, f);
+        const to = join(STATE_DIR_WSL, f);
+        if (existsSync(from) && !existsSync(to)) { try { copyFileSync(from, to); } catch {} }
+      }
+    }
+  } catch {}
+  return petChannelInfo();
+}
+
+export function petChannelInfo() {
+  return {
+    instanceId,
+    origin: petOrigin,
+    stateDir: STATE_DIR_WSL,
+    stateDirWin: STATE_DIR_WIN,
+    sharedDir: SHARED_DIR_WSL,
+    sharedDirWin: SHARED_DIR_WIN,
+    script: petScriptWin,
+  };
+}
+
+// 当前后端实例的 origin（桌宠菜单「打开工作台 / 设置 / 查看详情」用，禁止写死旧端口）
+let petOrigin = process.env.PI_PET_ORIGIN || "http://127.0.0.1:8900";
+export function setPetOrigin(origin) {
+  const clean = String(origin || "").trim().replace(/\/+$/, "");
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(clean)) petOrigin = clean;
+  return petOrigin;
+}
+export function getPetOrigin() {
+  return petOrigin;
+}
 
 function ps(script, timeout = 8000) {
   return new Promise((resolve) => {
@@ -45,15 +148,19 @@ export function petState() {
   return { ...raw, ageSec };
 }
 
-/** 是否在运行（CIM 查命令行含 pet.ps1 的 powershell 进程） */
-let runningCache = { at: 0, value: false };
+/** 是否在运行：只匹配本实例的 pet.ps1（按命令行 -InstanceId，缺省视为 prod） */
 export async function isPetRunning({ force = false } = {}) {
   if (!IS_WSL) return false;
   if (!force && Date.now() - runningCache.at < 15000) return runningCache.value;
   const out = await ps(
-    "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pet\\.ps1' } | Measure-Object | Select-Object -ExpandProperty Count"
+    "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pet\\.ps1' } | Select-Object -ExpandProperty CommandLine"
   );
-  const value = parseInt(out, 10) > 0;
+  const lines = String(out || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const value = lines.some((line) => {
+    const m = line.match(/-InstanceId\s+["']?([A-Za-z0-9._-]+)/i);
+    const id = m ? m[1] : "prod";
+    return id === instanceId;
+  });
   runningCache = { at: Date.now(), value };
   return value;
 }
@@ -69,6 +176,36 @@ export function sendPetEvent(ev) {
   const rec = { ...ev, ts: ev?.ts ?? Date.now() };
   appendFileSync(eventsFile, JSON.stringify(rec) + "\n", "utf8");
   return { ok: true, event: rec };
+}
+
+/** 桌宠 -> 后端 的动作队列（pet.actions.jsonl）：审批快捷回应 / 打开工作台 / 设置 / 定位详情 */
+export function drainPetActions() {
+  const out = [];
+  try {
+    if (!existsSync(actionsFile)) return out;
+    const fi = statSync(actionsFile);
+    if (fi.size < actionsOffset) actionsOffset = 0;
+    if (fi.size === actionsOffset) return out;
+    const buf = readFileSync(actionsFile);
+    let start = actionsOffset;
+    const slice = buf.subarray(start);
+    const text = slice.toString("utf8");
+    const lastNl = text.lastIndexOf("\n");
+    if (lastNl < 0) return out;
+    const consumedText = text.slice(0, lastNl + 1);
+    actionsOffset += Buffer.byteLength(consumedText, "utf8");
+    for (const line of consumedText.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try { out.push(JSON.parse(t)); } catch {}
+    }
+    // 文件消费完且偏大时清空，避免无限增长（服务重启后旧动作还有 ts 过期兜底）
+    if (actionsOffset >= fi.size && fi.size > 8192) {
+      writeFileSync(actionsFile, "", "utf8");
+      actionsOffset = 0;
+    }
+  } catch {}
+  return out;
 }
 
 /** 可用皮肤 + 当前皮肤 */
@@ -105,23 +242,50 @@ export function skins() {
  * （秒退），壳被强杀 / 崩溃 -> 桌宠的父进程看门狗 1s 内发现它没了，也自己退。
  * 先验证那 pid 还活着且确实是壳，避免旧文件把刚起来的桌宠判成“父进程已退”。
  */
+const TASKLIST = "/mnt/c/Windows/System32/tasklist.exe";
+let shellPidCache = { raw: "", at: 0, pid: 0 };
+
+function winProcessNameFast(pid) {
+  return new Promise((resolve) => {
+    if (!IS_WSL) return resolve(null);
+    execFile(TASKLIST, ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { timeout: 2500 }, (err, stdout) => {
+      if (err) return resolve(null); // tasklist 不可用时再退回 PowerShell
+      const line = String(stdout || "").split(/\r?\n/).find((l) => l.includes(`"${pid}"`));
+      const m = line && line.match(/^"([^"]+)"/);
+      resolve(m ? m[1] : "");
+    });
+  });
+}
+
 async function shellPid() {
-  let pid = 0;
-  try { pid = parseInt(readFileSync(shellPidFile, "utf8").trim(), 10) || 0; } catch { return 0; }
+  let raw = "";
+  try { raw = readFileSync(shellPidFile, "utf8").trim(); } catch { return 0; }
+  const pid = parseInt(raw, 10) || 0;
   if (!pid) return 0;
-  const name = (await ps(
-    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).Name`
-  )).trim();
-  return /^(pythonw?|pi-desktop)(\.exe)?$/i.test(name) ? pid : 0;
+  if (raw === shellPidCache.raw && Date.now() - shellPidCache.at < 15000) return shellPidCache.pid;
+  let name = await winProcessNameFast(pid);
+  if (name === null) {
+    name = (await ps(
+      `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).Name`
+    )).trim();
+  }
+  const valid = /^(pythonw?|pi-desktop)(\.exe)?$/i.test(name) ? pid : 0;
+  shellPidCache = { raw, at: Date.now(), pid: valid };
+  return valid;
 }
 
 /** pet.ps1 的启动参数（抽出来跟 shellPid 一起可单测） */
-export function petStartArgs(parentPid = 0) {
+export function petStartArgs(parentPid = 0, origin = petOrigin) {
   const args = [
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", petScriptWin,
     "-StateDir", STATE_DIR_WIN,
+    "-ResourceDir", SHARED_DIR_WIN,
+    "-InstanceId", instanceId,
+    "-BalanceConfig", `${SHARED_DIR_WIN}\\balance.json`,
+    "-Origin", origin || "http://127.0.0.1:8900",
   ];
   if (parentPid) args.push("-ParentPid", String(parentPid));
+  if (defaultPosOffsetX) args.push("-PosOffsetX", String(defaultPosOffsetX));
   return args;
 }
 
@@ -130,7 +294,7 @@ export { shellPid };
 /** 启动桌宠（不阻塞 WSL 调用方） */
 export async function startPet() {
   if (!IS_WSL) throw new Error("桌宠只能在 WSL 环境下启动");
-  if (!existsSync(join(STATE_DIR_WSL, "pet.ps1"))) throw new Error(`找不到 ${join(STATE_DIR_WSL, "pet.ps1")}`);
+  if (!existsSync(petScriptWsl)) throw new Error(`找不到 ${petScriptWsl}`);
   if (await isPetRunning({ force: true })) return { ok: true, already: true };
   try { rmSync(quitFile, { force: true }); } catch {}
 
@@ -182,6 +346,204 @@ export async function setSkin(skinId) {
     return { ok: true, skin: skinId, hot: true, note: "已热切换，约 0.5 秒内生效" };
   }
   return { ok: true, skin: skinId, hot: false, note: "桌宠未运行，下次启动生效" };
+}
+
+// ---------- 桌宠配置（pet.config.json：动画速度 / 注视半径 / 勿扰） ----------
+const PET_CFG_DEFAULTS = {
+  ttl: 20,
+  speed: 1.0,
+  gazeRadius: 520,
+  dndUntil: 0,
+};
+
+function readPetConfigRaw() {
+  let raw = {};
+  try { raw = JSON.parse(readFileSync(configFile, "utf8").replace(/^\uFEFF/, "")); } catch {}
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) raw = {};
+  return raw;
+}
+
+export function getPetConfig() {
+  const raw = readPetConfigRaw();
+  const speed = Number.isFinite(Number(raw.speed)) ? Number(raw.speed) : PET_CFG_DEFAULTS.speed;
+  const gazeRadius = Number.isFinite(Number(raw.gazeRadius)) ? Number(raw.gazeRadius) : PET_CFG_DEFAULTS.gazeRadius;
+  const dndUntil = Number.isFinite(Number(raw.dndUntil)) ? Number(raw.dndUntil) : 0;
+  const ttl = Number.isFinite(Number(raw.ttl)) ? Number(raw.ttl) : PET_CFG_DEFAULTS.ttl;
+  return {
+    ttl,
+    speed: Math.min(3, Math.max(0.25, speed)),
+    gazeRadius: Math.min(2400, Math.max(0, Math.round(gazeRadius))),
+    dndUntil: Math.max(0, Math.round(dndUntil)),
+    states: raw.states && typeof raw.states === "object" ? raw.states : {},
+  };
+}
+
+export function isDndActive(now = Date.now()) {
+  return getPetConfig().dndUntil > now;
+}
+
+export function savePetConfig(patch = {}) {
+  const raw = readPetConfigRaw();
+  const cur = getPetConfig();
+  const next = { ...raw, ...cur };
+  if (patch.speed !== undefined) {
+    const v = Number(patch.speed);
+    if (!Number.isFinite(v) || v < 0.25 || v > 3) throw new Error("动画速度需在 0.25~3 之间");
+    next.speed = v;
+  }
+  if (patch.gazeRadius !== undefined) {
+    const v = Number(patch.gazeRadius);
+    if (!Number.isFinite(v) || v < 0 || v > 2400) throw new Error("注视半径需在 0~2400 之间");
+    next.gazeRadius = Math.round(v);
+  }
+  if (patch.dndUntil !== undefined) {
+    const v = Number(patch.dndUntil);
+    if (!Number.isFinite(v) || v < 0) throw new Error("勿扰截止时间不合法");
+    next.dndUntil = Math.round(v);
+  }
+  if (patch.ttl !== undefined) {
+    const v = Number(patch.ttl);
+    if (!Number.isFinite(v) || v < 0 || v > 600) throw new Error("ttl 需在 0~600 之间");
+    next.ttl = v;
+  }
+  const obj = {
+    ttl: next.ttl,
+    speed: next.speed,
+    gazeRadius: next.gazeRadius,
+    dndUntil: next.dndUntil,
+    states: next.states || {},
+  };
+  writeFileSync(configFile, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  try { sendPetEvent({ cmd: "config" }); } catch {}
+  return getPetConfig();
+}
+
+/** 位置记忆：重置后下次启动回默认右下角；运行中通过事件立即归位 */
+export function resetPetPos() {
+  try { rmSync(posFile, { force: true }); } catch {}
+  try { sendPetEvent({ cmd: "resetPos" }); } catch {}
+  return { ok: true };
+}
+
+export function petPos() {
+  try { return JSON.parse(readFileSync(posFile, "utf8").replace(/^\uFEFF/, "")); } catch { return null; }
+}
+
+// ---------- 余额配置（balance.json，设置页可视化编辑） ----------
+function maskApiKey(key) {
+  const s = String(key || "");
+  if (!s) return "";
+  if (s.length <= 6) return "••••" + s.slice(-2);
+  return s.slice(0, Math.min(3, s.length - 4)) + "••••••" + s.slice(-4);
+}
+
+function sanitizeBalanceProvider(p, i = 0) {
+  const type = p?.type === "json" ? "json" : "deepseek";
+  const out = {
+    name: String(p?.name ?? "").trim(),
+    type,
+    disabled: !!p?.disabled,
+    apiKeyMasked: maskApiKey(p?.apiKey),
+    hasApiKey: !!String(p?.apiKey || "").trim(),
+  };
+  if (type === "json") {
+    out.url = String(p?.url ?? "").trim();
+    out.amountPath = String(p?.amountPath ?? "").trim();
+    out.currencyPath = String(p?.currencyPath ?? "").trim();
+    out.scale = Number.isFinite(Number(p?.scale)) ? Number(p?.scale) : 1;
+    out.unit = String(p?.unit ?? "").trim();
+    out.label = String(p?.label ?? "").trim();
+    out.authHeader = String(p?.authHeader ?? "").trim();
+    out.authPrefix = String(p?.authPrefix ?? "").trim();
+    out.extraPath = String(p?.extraPath ?? "").trim();
+  } else {
+    out.baseUrl = String(p?.baseUrl ?? "https://api.deepseek.com").trim();
+  }
+  out._index = i;
+  return out;
+}
+
+function readBalanceRaw() {
+  try {
+    const parsed = JSON.parse(readFileSync(balanceFile, "utf8").replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.providers)) return parsed;
+  } catch {}
+  return { providers: [] };
+}
+
+export function getBalanceConfig() {
+  const raw = readBalanceRaw();
+  return {
+    exists: existsSync(balanceFile),
+    path: winPath(balanceFile),
+    providers: raw.providers.map((p, i) => sanitizeBalanceProvider(p, i)),
+  };
+}
+
+export function saveBalanceConfig(providers) {
+  if (!Array.isArray(providers)) throw new Error("providers 必须是数组");
+  if (providers.length > 20) throw new Error("供应商最多 20 个");
+  const oldRaw = readBalanceRaw();
+  const oldList = oldRaw.providers || [];
+  const nextProviders = [];
+  const httpUrl = /^https?:\/\//i;
+  providers.forEach((p, i) => {
+    if (!p || typeof p !== "object") throw new Error(`第 ${i + 1} 个供应商格式不对`);
+    const type = p.type === "json" ? "json" : "deepseek";
+    const name = String(p.name ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+    if (!name) throw new Error(`第 ${i + 1} 个供应商缺少名称`);
+    if ([...name].length > 40) throw new Error(`第 ${i + 1} 个供应商名称太长`);
+    const hasOrig = p.originalIndex !== undefined && p.originalIndex !== null && p.originalIndex !== ""
+      && Number.isInteger(Number(p.originalIndex)) && Number(p.originalIndex) >= 0;
+    const prev = hasOrig ? (oldList[Number(p.originalIndex)] || null) : null;
+    let apiKey = String(p.apiKey ?? "").trim();
+    if (!apiKey && p.keepKey && prev?.apiKey) apiKey = prev.apiKey;
+
+    if (type === "json") {
+      const url = String(p.url ?? "").trim();
+      if (!url || !httpUrl.test(url)) throw new Error(`「${name}」的余额接口 URL 需以 http(s):// 开头`);
+      const scale = p.scale === "" || p.scale === undefined ? 1 : Number(p.scale);
+      if (!Number.isFinite(scale)) throw new Error(`「${name}」的 scale 必须是数字`);
+      nextProviders.push({
+        name,
+        type,
+        disabled: !!p.disabled,
+        url,
+        apiKey,
+        authHeader: String(p.authHeader ?? "").trim() || "Authorization",
+        authPrefix: String(p.authPrefix ?? "").trim() || "Bearer ",
+        amountPath: String(p.amountPath ?? "").trim(),
+        currencyPath: String(p.currencyPath ?? "").trim(),
+        scale,
+        unit: String(p.unit ?? "").trim(),
+        label: String(p.label ?? "").trim(),
+        extraPath: String(p.extraPath ?? "").trim(),
+      });
+    } else {
+      const baseUrl = String(p.baseUrl ?? "").trim() || "https://api.deepseek.com";
+      if (!httpUrl.test(baseUrl)) throw new Error(`「${name}」的 baseUrl 需以 http(s):// 开头`);
+      if (!p.disabled && !apiKey) throw new Error(`「${name}」还没填 API 密钥`);
+      nextProviders.push({ name, type: "deepseek", disabled: !!p.disabled, apiKey, baseUrl });
+    }
+  });
+  const out = { ...oldRaw, providers: nextProviders };
+  const tmp = `${balanceFile}.tmp`;
+  mkdirSync(SHARED_DIR_WSL, { recursive: true });
+  writeFileSync(tmp, JSON.stringify(out, null, 2) + "\n", "utf8");
+  renameSync(tmp, balanceFile);
+  return getBalanceConfig();
+}
+
+export async function openBalanceConfigFile() {
+  if (!IS_WSL) throw new Error("仅 WSL 环境可打开 Windows 目录");
+  if (!existsSync(balanceFile)) {
+    try {
+      if (existsSync(balanceExampleFile)) writeFileSync(balanceFile, readFileSync(balanceExampleFile, "utf8"), "utf8");
+      else writeFileSync(balanceFile, JSON.stringify({ providers: [] }, null, 2) + "\n", "utf8");
+    } catch (e) { throw new Error(`生成余额配置失败: ${e.message}`); }
+  }
+  await ps(`Start-Process notepad.exe '${winPath(balanceFile)}'`);
+  return { ok: true, path: winPath(balanceFile) };
 }
 
 // ---------- 皮肤管理（设置页用） ----------
@@ -332,6 +694,7 @@ export async function importSkin(name, b64) {
     throw new Error("皮肤名不合法（用字母/数字/下划线/短横线）");
   }
 
+  mkdirSync(STATE_DIR_WSL, { recursive: true });
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const zip = join(STATE_DIR_WSL, `.import-${stamp}.zip`);
   const tmp = join(STATE_DIR_WSL, `.import-${stamp}`);

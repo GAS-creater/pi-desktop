@@ -677,6 +677,7 @@ export class WorkbenchState extends EventEmitter {
 
   _applySession(data, ts) {
     const s = this.state.session;
+    const prevSessionId = s.id;
     s.id = data.id ?? null;
     s.file = data.file ?? null;
     s.name = data.name ?? null;
@@ -689,7 +690,12 @@ export class WorkbenchState extends EventEmitter {
     s.cwd = this.state.process.cwd || s.cwd;
     s.updatedAt = ts;
     const cur = this._currentRun();
-    if (cur && !cur.sessionId && s.id) cur.sessionId = s.id;
+    const curSid = cur?.sessionId || null;
+    if (cur && !curSid && s.id) cur.sessionId = s.id;
+    // 新会话 / 切换到其它会话：旧会话的 Run（包括已中断/失败）不再算当前 Run
+    if (s.id && prevSessionId && s.id !== prevSessionId) {
+      if (cur && (!curSid || curSid !== s.id)) this.state.currentRunId = null;
+    }
   }
 
   _applyStats(data, ts) {

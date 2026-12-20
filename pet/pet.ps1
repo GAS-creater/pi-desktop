@@ -11,17 +11,23 @@
 # v1.3.3: 退出时删掉 quit.flag —— pi-desktop 壳关窗会写这个标记来一起收掉桌宠,
 #         标记留在盘上会让下一次启动的桌宠秒退
 # v1.3.4: 状态文件兼容双路径 + pet.config.json 热重载 + 活动状态 TTL 兜底
-# 用法: powershell -NoProfile -ExecutionPolicy Bypass -File D:\pi-pet\pet.ps1 [-Skin <皮肤名>] [-GazeRadius 520]
+# v1.4.0: v1.2 桌宠联动 —— 精简右键菜单 + 审批快捷回应 + 单击/双击手势分流
+#         + 气泡边缘换向/限宽 + 位置记忆与多显示器保护 + 动作预览/注视半径/动画速度/勿扰
+# 用法: powershell -NoProfile -ExecutionPolicy Bypass -File D:\pi-pet\pet.ps1 [-Skin <皮肤名>] [-GazeRadius 520] [-Origin http://127.0.0.1:8900]
 
 param(
   [string]$StateDir = "D:\pi-pet",
+  [string]$ResourceDir = "",         # 共享资源目录（皮肤/balance 配置/脚本），默认同 StateDir
+  [string]$InstanceId = "prod",     # 桌宠实例标识（prod / port-8898），后端按它区分进程
+  [int]$PosOffsetX = 0,             # 首次启动默认位置横向偏移（测试实例错开正式桌宠）
   [string]$Skin = "",
   [int]$ParentPid = 0,
   [string]$QuitFile = "",
   [int]$GazeRadius = 520,          # 鼠标进入该半径内才开始注视, 0 = 关闭注视
   [string]$GazePoint = "",          # 调试用: 固定注视点 "x,y"(屏幕物理坐标), 忽略真实鼠标
   [string]$BalanceConfig = "",      # 余额配置 (默认 <StateDir>\balance.json)
-  [int]$BalanceTimeout = 8           # 余额接口超时(秒)
+  [int]$BalanceTimeout = 8,          # 余额接口超时(秒)
+  [string]$Origin = "http://127.0.0.1:8900"   # 当前 pi-desktop 后端地址（菜单/手势打开工作台用）
 )
 
 # DPI 感知：让坐标使用物理像素
@@ -57,21 +63,44 @@ public class LayeredWin {
 }
 "@
 
-$framesRoot = Join-Path $StateDir "frames"          # 兼容旧布局（无 skins 目录时）
-$skinsRoot  = Join-Path $StateDir "skins"           # v0.3.0: 皮肤目录
+if (-not $ResourceDir) { $ResourceDir = $StateDir }
+$framesRoot = Join-Path $ResourceDir "frames"       # 兼容旧布局（无 skins 目录时）
+$skinsRoot  = Join-Path $ResourceDir "skins"        # v0.3.0: 皮肤目录（多实例共享）
 $stateFile  = Join-Path $StateDir "state.json"
 $cfgFile    = Join-Path $StateDir "pet.config.json" # 动画/气泡/保持时长热更新
 $eventsFile = Join-Path $StateDir "pet.events.jsonl" # 热更新指令队列（逐行 JSON，追加写入）
 $legacyState = "D:\pi-pet\state.json"               # 旧扩展路径兼容（读取时取 ts 较新者）
 $skinCfg    = Join-Path $StateDir "skins.json"      # 记忆当前皮肤
 $logFile    = Join-Path $StateDir "pet.log"
+$actionsFile = Join-Path $StateDir "pet.actions.jsonl"  # 桌宠 -> 后端动作队列
+$posFile    = Join-Path $StateDir "pet-pos.json"        # 位置记忆（物理像素）
+$script:utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$script:origin = if ($Origin) { $Origin.TrimEnd('/') } else { "http://127.0.0.1:8900" }
+$script:animSpeed = 1.0
+$script:gazeRadius = $GazeRadius
+$script:dndUntil = [long]0
+$script:dndActive = $false
+$script:approvalItems = @()
+function Get-NowMs { return [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) }
 if (-not $QuitFile) { $QuitFile = Join-Path $StateDir "quit.flag" }
 function Log([string]$m) {
   try { [System.IO.File]::AppendAllText($logFile, ("[{0}] {1}{2}" -f (Get-Date -Format "HH:mm:ss"), $m, [Environment]::NewLine), [System.Text.Encoding]::UTF8) } catch {}
 }
 
+# ---- 单实例互斥（按 InstanceId 隔离）：同一通道重复拉起时直接退出，避免两只桌宠抢同一个状态目录 ----
+$script:petMutex = $null
+try {
+  $mutexName = "Local\pi-pet-" + ($InstanceId -replace '[^A-Za-z0-9._-]', '_')
+  $script:petMutex = New-Object System.Threading.Mutex($false, $mutexName)
+  if (-not $script:petMutex.WaitOne(0)) {
+    Log "已有同名桌宠实例在运行 (InstanceId=$InstanceId) -> 本次退出"
+    exit 0
+  }
+} catch { Log "单实例互斥创建失败: $_" }
+
 # ---- v1.3.0 余额查询模块 (balance.ps1: 左键单击 -> 查 API 余额 -> 气泡) ----
 $balScript = Join-Path $PSScriptRoot "balance.ps1"
+if (-not (Test-Path $balScript)) { $balScript = Join-Path $ResourceDir "balance.ps1" }
 if (-not (Test-Path $balScript)) { $balScript = Join-Path $StateDir "balance.ps1" }
 $script:balReady = $false
 $script:balStamp = $null
@@ -112,6 +141,10 @@ $DRAW_W = [Math]::Floor($CELL_W * $fitScale)
 $DRAW_H = [Math]::Floor($CELL_H * $fitScale)
 $DRAW_X = [Math]::Floor(($VIEW_W - $DRAW_W) / 2)
 $DRAW_Y = $VIEW_H - $DRAW_H
+# 气泡方向: up = 气泡在上（桌宠贴窗口底）, down = 气泡在下（桌宠贴窗口顶, 防止贴近屏幕顶部被裁）
+$script:layoutDir = "up"
+$script:petOffsetY = $BUBBLE_H
+$script:bubbleOffsetY = 0
 
 # ---- 状态配置 ----
 $cfg = [ordered]@{
@@ -156,7 +189,24 @@ function Sync-PetConfig {
         if ($null -ne $o.bubble) { $cfg[$name].bubble = [string]$o.bubble }
       }
     }
-    Log "动画配置已重载 ttl=$($script:stateTtl)s"
+    if ($null -ne $j.speed) {
+      $sp = [double]$j.speed
+      if ($sp -lt 0.25) { $sp = 0.25 }; if ($sp -gt 3.0) { $sp = 3.0 }
+      $script:animSpeed = $sp
+    }
+    if ($null -ne $j.gazeRadius) {
+      $gr = [int]$j.gazeRadius
+      if ($gr -lt 0) { $gr = 0 }; if ($gr -gt 2400) { $gr = 2400 }
+      $script:gazeRadius = $gr
+    }
+    if ($null -ne $j.dndUntil) { $script:dndUntil = [long]$j.dndUntil }
+    $wasDnd = $script:dndActive
+    $script:dndActive = ($script:dndUntil -gt (Get-NowMs))
+    if ($script:dndActive -and -not $wasDnd) {
+      # 进入勿扰：立刻收起气泡（审批角标仍在右键菜单里）
+      $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null; $script:bubblePersist = $false
+    }
+    Log "动画配置已重载 ttl=$($script:stateTtl)s speed=$($script:animSpeed) gaze=$($script:gazeRadius) dnd=$($script:dndActive)"
   } catch { Log "动画配置重载失败: $_" }
 }
 Sync-PetConfig
@@ -246,17 +296,53 @@ function Sync-SkinMeta {
 }
 
 # 读取记忆的皮肤 / 命令行指定 / 默认第一个
-$script:skins = Get-SkinList
+$script:skins = @(Get-SkinList)
 Sync-SkinMeta
 $wantSkin = $Skin
 if (-not $wantSkin -and (Test-Path $skinCfg)) {
   try { $wantSkin = (Get-Content $skinCfg -Raw -Encoding UTF8 | ConvertFrom-Json).skin } catch {}
 }
-if (-not $script:skins.Contains($wantSkin)) {
+if ($script:skins -notcontains $wantSkin) {
   if ($script:skins.Count -gt 0) { $wantSkin = $script:skins[0] } else { $wantSkin = "default" }
 }
 
 # ---- 窗口 ----
+# 位置记忆：pet-pos.json 记录 { screen, x, y, scale }，x/y 是桌宠视口左上角（物理像素）
+function Resolve-InitialPetPos {
+  $primary = [System.Windows.Forms.Screen]::PrimaryScreen
+  $pwa = $primary.WorkingArea
+  $defXmax = [Math]::Max($pwa.Left, $pwa.Right - $VIEW_W)
+  $defX = [Math]::Min([Math]::Max($pwa.Left, $pwa.Right - $VIEW_W - 24 + $PosOffsetX), $defXmax)
+  $defY = [Math]::Max($pwa.Top, $pwa.Bottom - $PET_H - 12)
+  $saved = $null
+  if (Test-Path $posFile) {
+    try {
+      $raw = [System.IO.File]::ReadAllText($posFile, [System.Text.Encoding]::UTF8) -replace "^\uFEFF", ""
+      $saved = $raw | ConvertFrom-Json
+    } catch { $saved = $null }
+  }
+  if ($saved -and $null -ne $saved.x -and $null -ne $saved.y) {
+    $scr = $null
+    if ($saved.screen) {
+      foreach ($sc in [System.Windows.Forms.Screen]::AllScreens) {
+        if ($sc.DeviceName -eq [string]$saved.screen) { $scr = $sc; break }
+      }
+    }
+    # 记录的显示器已不存在（拔掉副屏）-> 回落主屏右下角默认位置
+    if (-not $scr) { return @{ x = [int]$defX; y = [int]$defY } }
+    $wa = $scr.WorkingArea
+    $sx = [int]$saved.x; $sy = [int]$saved.y
+    # 分辨率/工作区变化 -> 钳制回可视区
+    $maxX = $wa.Right - $VIEW_W; $maxY = $wa.Bottom - $PET_H
+    if ($maxX -lt $wa.Left) { $maxX = $wa.Left }
+    if ($maxY -lt $wa.Top) { $maxY = $wa.Top }
+    $sx = [Math]::Min([Math]::Max($sx, $wa.Left), $maxX)
+    $sy = [Math]::Min([Math]::Max($sy, $wa.Top), $maxY)
+    return @{ x = [int]$sx; y = [int]$sy }
+  }
+  return @{ x = [int]$defX; y = [int]$defY }
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.TopMost = $true
@@ -264,8 +350,106 @@ $form.ShowInTaskbar = $false
 $form.BackColor = [System.Drawing.Color]::Black
 $form.StartPosition = "Manual"
 $form.ClientSize = New-Object System.Drawing.Size($VIEW_W, $VIEW_H)
-$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-$form.Location = New-Object System.Drawing.Point([Math]::Max(0, ($wa.Right - $VIEW_W - 24)), [Math]::Max(0, ($wa.Bottom - $VIEW_H - 12)))
+$initPos = Resolve-InitialPetPos
+$form.Location = New-Object System.Drawing.Point($initPos.x, ($initPos.y - $script:petOffsetY))
+
+function Get-PetScreen {
+  $cx = $form.Left + [int]($VIEW_W / 2)
+  $cy = $form.Top + $script:petOffsetY + [int]($PET_H / 2)
+  $scr = [System.Windows.Forms.Screen]::FromPoint((New-Object System.Drawing.Point($cx, $cy)))
+  if (-not $scr) { $scr = [System.Windows.Forms.Screen]::PrimaryScreen }
+  return $scr
+}
+
+function Save-PetPos {
+  try {
+    $petX = [int]$form.Left
+    $petY = [int]($form.Top + $script:petOffsetY)
+    $pt = New-Object System.Drawing.Point(($petX + [int]($VIEW_W / 2)), ($petY + [int]($PET_H / 2)))
+    $scr = [System.Windows.Forms.Screen]::FromPoint($pt)
+    if (-not $scr) { $scr = [System.Windows.Forms.Screen]::PrimaryScreen }
+    $obj = @{ screen = [string]$scr.DeviceName; x = $petX; y = $petY; scale = 1.0 }
+    [System.IO.File]::WriteAllText($posFile, ($obj | ConvertTo-Json -Compress), $script:utf8NoBom)
+  } catch { Log "保存位置失败: $_" }
+}
+
+function Update-BubbleDirection {
+  if ($script:dragging) { return }
+  $scr = Get-PetScreen
+  $wa = $scr.WorkingArea
+  $petTop = $form.Top + $script:petOffsetY
+  $dir = if (($petTop - $wa.Top) -lt $BUBBLE_H) { "down" } else { "up" }
+  if ($dir -ne $script:layoutDir) {
+    $oldPetTop = $petTop
+    $script:layoutDir = $dir
+    if ($dir -eq "down") { $script:petOffsetY = 0; $script:bubbleOffsetY = $PET_H }
+    else { $script:petOffsetY = $BUBBLE_H; $script:bubbleOffsetY = 0 }
+    $newTop = $oldPetTop - $script:petOffsetY
+    $form.Location = New-Object System.Drawing.Point($form.Left, $newTop)
+    try { if ($script:snapshot) { $script:snapshot.Dispose() } } catch {}
+    $script:snapshot = $null
+  }
+}
+
+function Clamp-PetWindow([switch]$UseCursor) {
+  $scr = $null
+  if ($UseCursor) {
+    $cp = [System.Windows.Forms.Cursor]::Position
+    $scr = [System.Windows.Forms.Screen]::FromPoint($cp)
+  }
+  if (-not $scr) { $scr = Get-PetScreen }
+  $wa = $scr.WorkingArea
+  $petX = [int]$form.Left
+  $petY = [int]($form.Top + $script:petOffsetY)
+  $maxX = $wa.Right - $VIEW_W; $maxY = $wa.Bottom - $PET_H
+  if ($maxX -lt $wa.Left) { $maxX = $wa.Left }
+  if ($maxY -lt $wa.Top) { $maxY = $wa.Top }
+  $nx = [Math]::Min([Math]::Max($petX, $wa.Left), $maxX)
+  $ny = [Math]::Min([Math]::Max($petY, $wa.Top), $maxY)
+  if ($nx -ne $petX -or $ny -ne $petY) {
+    $form.Location = New-Object System.Drawing.Point($nx, ($ny - $script:petOffsetY))
+    return $true
+  }
+  return $false
+}
+
+$script:screenSig = ""
+function Get-ScreenSignature {
+  $parts = @()
+  foreach ($sc in [System.Windows.Forms.Screen]::AllScreens) {
+    $wa = $sc.WorkingArea
+    $parts += ("{0}:{1},{2},{3},{4}" -f $sc.DeviceName, $wa.Left, $wa.Top, $wa.Width, $wa.Height)
+  }
+  return ($parts -join "|")
+}
+
+function Ensure-PetVisible {
+  $sig = Get-ScreenSignature
+  if ($sig -eq $script:screenSig) { return }
+  $wasEmpty = [string]::IsNullOrEmpty($script:screenSig)
+  $script:screenSig = $sig
+  if ($script:dragging) { return }
+  # 显示器插拔/分辨率变化：拉回最近的可视工作区并记下来
+  [void](Clamp-PetWindow)
+  Update-BubbleDirection
+  if (-not $wasEmpty) { Log "显示区域变化，位置已校正 ($sig)" }
+}
+
+function Reset-PetPos {
+  $scr = [System.Windows.Forms.Screen]::PrimaryScreen
+  $wa = $scr.WorkingArea
+  $nxMax = [Math]::Max($wa.Left, $wa.Right - $VIEW_W)
+  $nx = [Math]::Min([Math]::Max($wa.Left, $wa.Right - $VIEW_W - 24 + $PosOffsetX), $nxMax)
+  $ny = [Math]::Max($wa.Top, $wa.Bottom - $PET_H - 12)
+  if ($script:bubbleText) {
+    $script:layoutDir = if (($ny - $wa.Top) -lt $BUBBLE_H) { "down" } else { "up" }
+    if ($script:layoutDir -eq "down") { $script:petOffsetY = 0; $script:bubbleOffsetY = $PET_H }
+    else { $script:petOffsetY = $BUBBLE_H; $script:bubbleOffsetY = 0 }
+  }
+  $form.Location = New-Object System.Drawing.Point($nx, ($ny - $script:petOffsetY))
+  Save-PetPos
+  Log "位置已重置 -> ($nx,$ny)"
+}
 
 $bmp = New-Object System.Drawing.Bitmap($VIEW_W, $VIEW_H, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $gfx = [System.Drawing.Graphics]::FromImage($bmp)
@@ -293,6 +477,7 @@ $script:noiseTile = New-NoiseTile 56
 $script:snapshot = $null          # 气泡区域的屏幕底图(已模糊) -> 毛玻璃
 $script:snapshotAt = [DateTime]::MinValue
 $script:snapshotPos = @(0, 0)
+$script:snapshotDir = "up"
 
 # 气泡字体：全局统一字号/字重（所有气泡文字格式完全一致, 不再随消息长度缩放）
 $script:bubbleFont = New-Object System.Drawing.Font("Microsoft YaHei UI", 8.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
@@ -331,7 +516,8 @@ function Convert-ToDisplayText([string]$t) {
     [void]$sb.Append($c)
   }
   $out = $sb.ToString().Trim()
-  if ($out.Length -gt 60) { $out = $out.Substring(0, 59) + "…" }
+  # v1.4.1: 气泡严格单行短文案（最多 15 个字，超出截断加省略号；余额如 DeepSeek ¥23.23 正好 15 字完整显示）
+  if ($out.Length -gt 15) { $out = $out.Substring(0, 14) + "…" }
   return $out
 }
 
@@ -365,8 +551,9 @@ function Split-BubbleLines([string]$text, $font, [double]$maxW, [int]$maxLines =
 # 预计算气泡版式（只在气泡出现时算一次）
 function New-BubbleLayout([string]$text) {
   $font = $script:bubbleFont
-  $maxTextW = $VIEW_W - 30
-  $lines = Split-BubbleLines $text $font $maxTextW 2
+  # 严格单行：限宽并按 1 行截断（超出加省略号）
+  $maxTextW = $VIEW_W - 48
+  $lines = Split-BubbleLines $text $font $maxTextW 1
   if ($script:bubbleLineH -le 0) { $script:bubbleLineH = [double]$font.GetHeight($gfx) }
   $lineH = $script:bubbleLineH
   $textW = 0.0
@@ -377,13 +564,12 @@ function New-BubbleLayout([string]$text) {
   $bh = [int][Math]::Ceiling($lineH * $lines.Count) + 10
   $bw = [int][Math]::Ceiling($textW) + 22
   if ($bw -lt 54) { $bw = 54 }
-  if ($bw -gt ($VIEW_W - 8)) { $bw = $VIEW_W - 8 }
+  if ($bw -gt ($VIEW_W - 20)) { $bw = $VIEW_W - 20 }
   if ($bh -gt ($BUBBLE_H - 10)) { $bh = $BUBBLE_H - 10 }
   return @{
     lines = $lines; font = $font; lineH = $lineH
     bw = $bw; bh = $bh
     bx = [int](($VIEW_W - $bw) / 2)
-    by = $BUBBLE_H - 8 - $bh
   }
 }
 
@@ -391,10 +577,10 @@ function New-BubbleLayout([string]$text) {
 function Update-Backdrop {
   $script:snapshotAt = Get-Date
   try {
-    $w = $VIEW_W; $h = $BUBBLE_H + 6
+    $w = $VIEW_W; $h = $BUBBLE_H
     $src = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g1 = [System.Drawing.Graphics]::FromImage($src)
-    $g1.CopyFromScreen($form.Left, $form.Top, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    $g1.CopyFromScreen($form.Left, ($form.Top + $script:bubbleOffsetY), 0, 0, (New-Object System.Drawing.Size($w, $h)))
     $g1.Dispose()
     $sw = [Math]::Max(6, [int]($w / 7)); $sh = [Math]::Max(3, [int]($h / 7))
     $small = New-Object System.Drawing.Bitmap($sw, $sh, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -410,6 +596,7 @@ function Update-Backdrop {
     if ($script:snapshot) { $script:snapshot.Dispose() }
     $script:snapshot = $out
     $script:snapshotPos = @($form.Left, $form.Top)
+    $script:snapshotDir = $script:layoutDir
   } catch {
     if ($script:snapshot) { try { $script:snapshot.Dispose() } catch {} }
     $script:snapshot = $null
@@ -428,20 +615,32 @@ function Draw-Bubble {
     if ($remain -lt 0.28) { $alpha = [Math]::Min($alpha, [Math]::Max(0.0, $remain / 0.28)) }
   } elseif (-not $script:bubblePersist) { return }
   if ($alpha -le 0.02) { return }
-  $slide = [int][Math]::Round((1.0 - [Math]::Min(1.0, [Math]::Max(0.0, $age / 0.18))) * -6.0)
+  $isDown = ($script:layoutDir -eq "down")
+  $slideDir = if ($isDown) { 6.0 } else { -6.0 }
+  $slide = [int][Math]::Round((1.0 - [Math]::Min(1.0, [Math]::Max(0.0, $age / 0.18))) * $slideDir)
 
   $L = $script:bubbleLayout
   $bx = $L.bx; $bw = $L.bw; $bh = $L.bh
-  $by = $L.by + $slide
-  if ($by -lt 3) { $by = 3 }
+  if ($isDown) { $by = $script:bubbleOffsetY + 8 + $slide }
+  else { $by = $script:bubbleOffsetY + $BUBBLE_H - 8 - $bh + $slide }
+  $minY = $script:bubbleOffsetY + 2
+  $maxY = $script:bubbleOffsetY + $BUBBLE_H - 4 - $bh
+  if ($by -lt $minY) { $by = $minY }
+  if ($by -gt $maxY) { $by = $maxY }
   $r = 10
   if ($r -gt [int]($bh / 2)) { $r = [int]($bh / 2) }
   $tailX = [int]($VIEW_W / 2)
-  $tailTop = $by + $bh - 2
-  $tailTip = [Math]::Min($BUBBLE_H - 2, $tailTop + 7)
+  if ($isDown) {
+    $tailTop = $by + 2
+    $tailTip = [Math]::Max($script:bubbleOffsetY + 2, $tailTop - 7)
+  } else {
+    $tailTop = $by + $bh - 2
+    $tailTip = [Math]::Min($script:bubbleOffsetY + $BUBBLE_H - 2, $tailTop + 7)
+  }
 
   # 毛玻璃底: 仅当底图有效且窗口未移动时使用, 否则退化为高不透明度白底
   $useSnap = ($script:snapshot -ne $null) -and (-not $script:dragging) -and
+             ($script:snapshotDir -eq $script:layoutDir) -and
              $script:snapshotPos[0] -eq $form.Left -and $script:snapshotPos[1] -eq $form.Top
   if ($useSnap) { $whiteA = [int](148 * $alpha) } else { $whiteA = [int](226 * $alpha) }
 
@@ -467,7 +666,7 @@ function Draw-Bubble {
 
   # 1) 模糊底图 2) 半透明白 3) 斜向玻璃高光 4) 细噪点
   $gfx.SetClip($glass, [System.Drawing.Drawing2D.CombineMode]::Replace)
-  if ($useSnap) { $gfx.DrawImage($script:snapshot, 0, 0, $VIEW_W, $script:snapshot.Height) }
+  if ($useSnap) { $gfx.DrawImage($script:snapshot, 0, $script:bubbleOffsetY, $VIEW_W, $script:snapshot.Height) }
   $gfx.ResetClip()
 
   $whiteBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($whiteA, 255, 255, 255))
@@ -531,7 +730,7 @@ $form.add_Shown({
   [LayeredWin]::SetWindowLong($hwnd, -20, $ex) | Out-Null
   $script:hwnd = $hwnd
   Log "分层窗口就绪 hwnd=$hwnd 视口=${VIEW_W}x${VIEW_H} 等比缩放=$fitScale"
-  Log "窗口位置: L=$($form.Left) T=$($form.Top) 中心=($($form.Left + [int]($VIEW_W / 2)),$($form.Top + $BUBBLE_H + [int]($PET_H / 2)))"
+  Log "窗口位置: L=$($form.Left) T=$($form.Top) 桌宠=($($form.Left + [int]($VIEW_W / 2)),$($form.Top + $script:petOffsetY + [int]($PET_H / 2)))"
 })
 
 $frames = @{}
@@ -551,7 +750,8 @@ function Render-Frame {
       $amp = [Math]::Min(1.0, $remain / 0.9) * 7.0
       $xoff += [Math]::Round([Math]::Sin($remain * 42.0) * $amp)
     }
-    $gfx.DrawImage($frame, ($DRAW_X + [int]$xoff), $DRAW_Y, $DRAW_W, $DRAW_H)
+    $drawY = if ($script:layoutDir -eq "down") { 0 } else { $VIEW_H - $DRAW_H }
+    $gfx.DrawImage($frame, ($DRAW_X + [int]$xoff), $drawY, $DRAW_W, $DRAW_H)
   }
   if ($script:bubbleText -and $script:bubbleLayout) {
     if (-not $script:bubbleHideAt -or (Get-Date) -lt $script:bubbleHideAt.AddMilliseconds(150)) {
@@ -588,6 +788,7 @@ $script:lastEvSeq = [long]-1
 $script:bubbleText = ""; $script:bubbleLayout = $null
 $script:bubblePersist = $false
 $script:bubbleShowAt = Get-Date; $script:bubbleHideAt = $null
+$script:previewDue = $false; $script:previewTimer = $null
 $script:curFrame = $null
 $script:dragging = $false
 $script:dragDir = "lift"
@@ -596,12 +797,22 @@ $script:closing = $false
 $script:gazing = $false; $script:gazeIdx = -1; $script:lastGazeLog = [DateTime]::MinValue
 $script:shakeUntil = [DateTime]::MinValue
 
+function Clear-Bubble {
+  $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null; $script:bubblePersist = $false
+}
+
 function Show-Bubble([string]$text, [double]$seconds = 3.0) {
-  $t = Convert-ToDisplayText $text
-  if ([string]::IsNullOrEmpty($t)) {
-    $script:bubbleText = ""; $script:bubbleLayout = $null; $script:bubbleHideAt = $null; $script:bubblePersist = $false
+  if ($script:dndActive -or ($script:dndUntil -gt (Get-NowMs))) {
+    # 勿扰模式：静音桌宠气泡（审批仍可在右键菜单处理）
+    Clear-Bubble
     return
   }
+  $t = Convert-ToDisplayText $text
+  if ([string]::IsNullOrEmpty($t)) {
+    Clear-Bubble
+    return
+  }
+  try { Update-BubbleDirection } catch { Log "气泡方向计算失败: $_" }
   $script:bubbleText = $t
   try { $script:bubbleLayout = New-BubbleLayout $t }
   catch { Log "气泡版式异常: $_"; $script:bubbleLayout = $null; $script:bubbleText = "" }
@@ -626,6 +837,76 @@ function Invoke-BalanceClick {
   catch { Log "余额查询异常: $_" }
   Set-PetState "waving" $msg
   Log "点击查余额 -> $($msg -replace "`n", ' | ')"
+}
+
+# ---- v1.4.0 桌宠 -> 后端动作队列 / 打开界面 / 审批快捷回应 ----
+function Clip-Text([string]$t, [int]$max) {
+  if ([string]::IsNullOrEmpty($t)) { return "" }
+  $s = ($t -replace "[\r\n\t]+", " " -replace "\s+", " ").Trim()
+  if ($s.Length -gt $max) { $s = $s.Substring(0, [Math]::Max(1, $max - 1)) + "…" }
+  return $s
+}
+
+function Write-PetAction($obj) {
+  try {
+    $rec = @{}
+    foreach ($k in $obj.Keys) { $rec[$k] = $obj[$k] }
+    $rec["ts"] = Get-NowMs
+    $line = ($rec | ConvertTo-Json -Compress -Depth 4)
+    [System.IO.File]::AppendAllText($actionsFile, ($line + "`n"), $script:utf8NoBom)
+    return $true
+  } catch { Log "写动作失败: $_"; return $false }
+}
+
+function Test-PetOrigin {
+  try {
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromMilliseconds(800)
+    $url = $script:origin.TrimEnd('/') + "/api/health"
+    $resp = $client.GetAsync($url).GetAwaiter().GetResult()
+    $ok = [bool]$resp.IsSuccessStatusCode
+    $client.Dispose()
+    return $ok
+  } catch { return $false }
+}
+
+function Open-PetUi([string]$target, [string]$id = "") {
+  if (-not (Test-PetOrigin)) {
+    Show-Bubble "工作台没连上，检查一下 pi-desktop" 3.0
+    Log "打开界面失败: 后端不可达 target=$target origin=$script:origin"
+    return
+  }
+  $act = @{ type = "open"; target = $target }
+  if ($id) { $act["id"] = $id }
+  [void](Write-PetAction $act)
+  Log "请求打开界面 target=$target id=$id origin=$script:origin"
+}
+
+function Send-ApprovalDecision([string]$id, [string]$decision) {
+  if (-not $id) { return }
+  if ($decision -ne "allow" -and $decision -ne "deny") { return }
+  [void](Write-PetAction @{ type = "approval"; id = $id; decision = $decision })
+  if ($decision -eq "allow") { Show-Bubble "已允许" 1.2 } else { Show-Bubble "已拒绝" 1.2 }
+  Log "审批快捷回应 id=$id decision=$decision"
+}
+
+function Switch-RandomSkin {
+  $others = @($script:skins | Where-Object { $_ -ne $script:curSkin })
+  if ($others.Count -gt 0) { Switch-Skin ($others | Get-Random) }
+  else { Show-Bubble "只有这一套皮肤哦" 1.8 }
+}
+
+# 左键单击：有待审批 -> 审批中心；失败 -> 会话错误；其它 -> 查余额
+function Handle-PetClick {
+  if ($script:approvalItems.Count -gt 0) {
+    Open-PetUi "approval" ([string]$script:approvalItems[0].id)
+    return
+  }
+  if ($script:cur -eq "failed") {
+    Open-PetUi "error"
+    return
+  }
+  Invoke-BalanceClick
 }
 
 # 右键菜单: 打开余额配置(缺文件时从模板生成)
@@ -666,7 +947,7 @@ function Set-PetState([string]$name, [string]$msg) {
 }
 
 function Switch-Skin([string]$name) {
-  if (-not $script:skins.Contains($name)) { Log "未知皮肤: $name"; return }
+  if ($script:skins -notcontains $name) { Log "未知皮肤: $name"; return }
   Load-Skin $name | Out-Null
   try { @{ skin = $name } | ConvertTo-Json | Set-Content -Path $skinCfg -Encoding UTF8 } catch {}
   if ($script:frames.ContainsKey($script:cur)) {
@@ -727,6 +1008,10 @@ function Read-PetEvents {
 
 function Invoke-PetEvent($ev) {
   $cmd = [string]$ev.cmd
+  if ($null -ne $ev.origin) {
+    $o = ([string]$ev.origin).Trim().TrimEnd('/')
+    if ($o -match '^https?://(127\.0\.0\.1|localhost)(:\d+)?$') { $script:origin = $o }
+  }
   if ($null -ne $ev.seq) {
     $seqVal = [long]-1
     if ([long]::TryParse([string]$ev.seq, [ref]$seqVal)) {
@@ -738,6 +1023,7 @@ function Invoke-PetEvent($ev) {
     "state" {
       $st = [string]$ev.state
       $msg = if ($null -ne $ev.msg) { [string]$ev.msg } else { "" }
+      $script:previewDue = $false
       $persist = ($st -eq "waiting" -or $st -eq "failed" -or $ev.persistent -eq $true)
       if ($frames.ContainsKey($st) -and $frames[$st].Count -gt 0) {
         if ($st -ne $script:cur) { Set-PetState $st $msg }
@@ -754,6 +1040,64 @@ function Invoke-PetEvent($ev) {
     "bubble" {
       $secs = if ($null -ne $ev.secs) { [double]$ev.secs } else { 4.0 }
       Show-Bubble ([string]$ev.msg) $secs
+    }
+    "approval" {
+      $items = @()
+      foreach ($it in @($ev.items)) {
+        if ($null -eq $it) { continue }
+        $iid = [string]$it.id
+        if (-not $iid) { continue }
+        $ttl = Clip-Text ([string]$it.title) 24
+        $tool = Clip-Text ([string]$it.tool) 16
+        $items += @{
+          id = $iid
+          tool = $tool
+          title = $(if ($ttl) { $ttl } else { "需要确认" })
+          confirmable = ($it.confirmable -ne $false)
+        }
+      }
+      $script:approvalItems = @($items)
+      Log "审批快照 -> $($items.Count) 项"
+      if ($items.Count -eq 0 -and $script:cur -eq "waiting" -and $script:bubblePersist) {
+        Clear-Bubble
+        Render-Frame $script:curFrame
+      } elseif ($items.Count -gt 0 -and $script:cur -eq "waiting") {
+        # 气泡只提示待审批数量（单行短文案）
+        Show-Bubble ("待审批 {0} 项" -f $items.Count) 0
+      }
+    }
+    "preview" {
+      $st = [string]$ev.state
+      $msg = if ($null -ne $ev.msg) { [string]$ev.msg } else { "" }
+      $script:previewDue = $false
+      if ($frames.ContainsKey($st) -and $frames[$st].Count -gt 0) {
+        Set-PetState $st $msg
+        if ($st -ne "idle") {
+          $script:previewDue = $true
+          if (-not $script:previewTimer) {
+            $script:previewTimer = New-Object System.Windows.Forms.Timer
+            $script:previewTimer.Interval = 2800
+            $script:previewTimer.add_Tick({
+              $script:previewTimer.Stop()
+              if (-not $script:closing -and $script:previewDue) {
+                $script:previewDue = $false
+                Set-PetState "idle" ""
+              }
+            })
+          }
+          $script:previewTimer.Stop()
+          $script:previewTimer.Start()
+        }
+      } else {
+        if ($frames.ContainsKey("idle")) { Set-PetState "idle" "当前皮肤缺这个动作帧，已回落到待机" }
+        Log "预览状态缺帧: $st -> idle"
+      }
+      Log "动作预览 -> $st"
+    }
+    "resetPos" { Reset-PetPos }
+    "origin" {
+      $o = ([string]$ev.origin).Trim().TrimEnd('/')
+      if ($o -match '^https?://(127\.0\.0\.1|localhost)(:\d+)?$') { $script:origin = $o; Log "后端地址 -> $o" }
     }
     "skin" { Switch-Skin ([string]$ev.skin) }
     "reload" { Invoke-PetReload }
@@ -782,7 +1126,7 @@ $animTimer.add_Tick({
   # 注视中: 画面交给 gazeTimer, 保持注视帧不被动画覆盖
   if ($script:gazing -and -not $script:dragging) { return }
   if ($srcCfg) {
-    $interval = 1000.0 / [double]$srcCfg.fps
+    $interval = 1000.0 / ([double]$srcCfg.fps * [Math]::Max(0.05, $script:animSpeed))
     $script:frameAcc += 100.0
     $list = if ($script:dragging) { $frames[$srcCfg.dir] } else { $frames[$script:cur] }
     if ($list -and $list.Count -gt 1) {
@@ -810,7 +1154,7 @@ $gazeTimer = New-Object System.Windows.Forms.Timer
 $gazeTimer.Interval = 120
 $gazeTimer.add_Tick({
   if ($script:closing -or $script:dragging) { return }
-  if ($GazeRadius -le 0 -or -not $script:lookFrames) { return }
+  if ($script:gazeRadius -le 0 -or -not $script:lookFrames) { return }
   # 只在休息类状态跟随鼠标（干活/报错时保持状态动画）
   $resting = ($script:cur -eq "idle") -or ($script:cur -eq "waiting")
   if (-not $resting) {
@@ -829,9 +1173,9 @@ $gazeTimer.add_Tick({
     $mx = $mp.X; $my = $mp.Y
   }
   $cx = $form.Left + [int]($VIEW_W / 2)
-  $cy = $form.Top + $BUBBLE_H + [int]($PET_H / 2)
+  $cy = $form.Top + $script:petOffsetY + [int]($PET_H / 2)
   $dx = [double]($mx - $cx); $dy = [double]($my - $cy)
-  if (($dx * $dx + $dy * $dy) -gt ([double]$GazeRadius * $GazeRadius)) {
+  if (($dx * $dx + $dy * $dy) -gt ([double]$script:gazeRadius * $script:gazeRadius)) {
     if ($script:gazing) { $script:gazing = $false; $script:gazeIdx = -1; if ($script:curFrame) { Render-Frame $script:curFrame } }
     return
   }
@@ -910,6 +1254,7 @@ $pollTimer.add_Tick({
       $j = $best.j
       $st = [string]$j.state
       $msg = if ($null -ne $j.msg) { [string]$j.msg } else { "" }
+      $script:previewDue = $false
       $tsMs = 0; [void][long]::TryParse([string]$j.ts, [ref]$tsMs)
       if ($st -ne $script:cur) {
         Set-PetState $st $msg
@@ -959,13 +1304,81 @@ $watchTimer.add_Tick({
 })
 $watchTimer.Start()
 
-# ---- 交互: 左键拖拽=拎起动画, 单击=查大模型余额, 双击=随机换肤, 右键=菜单 ----
+# ---- 显示器/分辨率变化看门狗: 位置拉回可视区 ----
+$screenTimer = New-Object System.Windows.Forms.Timer
+$screenTimer.Interval = 1500
+$screenTimer.add_Tick({
+  if ($script:closing) { return }
+  try { Ensure-PetVisible } catch {}
+})
+$screenTimer.Start()
+
+# ---- 交互: 左键拖拽=拎起动画, 单击=按状态分流, 双击=打开工作台, 右键=精简菜单 ----
 $script:dragOn = $false; $script:dragOff = @(0,0)
 $script:clickPending = $false; $script:lastClickAt = $null; $script:clickTimer = $null
+function Show-PetContextMenu($loc) {
+  $menu = New-Object System.Windows.Forms.ContextMenuStrip
+  $appr = @($script:approvalItems)
+  if ($appr.Count -eq 1) {
+    $a = $appr[0]
+    if ($a.confirmable -ne $false) {
+      $mi = $menu.Items.Add("✓ 允许：" + [string]$a.title)
+      $mi.Tag = @([string]$a.id, "allow")
+      $mi.add_Click({ param($s2,$e2) $t = $s2.Tag; Send-ApprovalDecision ([string]$t[0]) ([string]$t[1]) })
+      $mi = $menu.Items.Add("✕ 拒绝")
+      $mi.Tag = @([string]$a.id, "deny")
+      $mi.add_Click({ param($s2,$e2) $t = $s2.Tag; Send-ApprovalDecision ([string]$t[0]) ([string]$t[1]) })
+    }
+    $miDetail = $menu.Items.Add("查看详情…")
+    $miDetail.Tag = [string]$a.id
+    $miDetail.add_Click({ param($s2,$e2) Open-PetUi "approval" ([string]$s2.Tag) })
+    $menu.Items.Add("-") | Out-Null
+  } elseif ($appr.Count -gt 1) {
+    $sub = $menu.Items.Add("待审批 ($($appr.Count)) ▸")
+    for ($i = 0; $i -lt $appr.Count; $i++) {
+      $a = $appr[$i]
+      if ($a.confirmable -ne $false) {
+        $m1 = $sub.DropDownItems.Add("✓ 允许：" + [string]$a.title)
+        $m1.Tag = @([string]$a.id, "allow")
+        $m1.add_Click({ param($s2,$e2) $t = $s2.Tag; Send-ApprovalDecision ([string]$t[0]) ([string]$t[1]) })
+        $m2 = $sub.DropDownItems.Add("✕ 拒绝：" + [string]$a.title)
+        $m2.Tag = @([string]$a.id, "deny")
+        $m2.add_Click({ param($s2,$e2) $t = $s2.Tag; Send-ApprovalDecision ([string]$t[0]) ([string]$t[1]) })
+      } else {
+        $m1 = $sub.DropDownItems.Add("查看详情：" + [string]$a.title)
+        $m1.Tag = [string]$a.id
+        $m1.add_Click({ param($s2,$e2) Open-PetUi "approval" ([string]$s2.Tag) })
+      }
+      if ($i -lt $appr.Count - 1) { [void]$sub.DropDownItems.Add("-") }
+    }
+    $menu.Items.Add("-") | Out-Null
+  }
+  $miOpen = $menu.Items.Add("打开工作台")
+  $miOpen.add_Click({ param($s2,$e2) Open-PetUi "workbench" })
+  $skinMenu = $menu.Items.Add("换皮肤 ▸")
+  $miRand = $skinMenu.DropDownItems.Add("随机换肤")
+  $miRand.add_Click({ param($s2,$e2) Switch-RandomSkin })
+  [void]$skinMenu.DropDownItems.Add("-")
+  foreach ($n in $script:skins) {
+    $disp = $script:skinMeta[$n]
+    if (-not $disp) { $disp = $n }
+    $label = if ($n -eq $script:curSkin) { "✓ $disp" } else { $disp }
+    $mi = $skinMenu.DropDownItems.Add($label)
+    $mi.Tag = $n
+    $mi.add_Click({ param($s2,$e2) Switch-Skin ([string]$s2.Tag) })
+  }
+  $menu.Items.Add("-") | Out-Null
+  $miSettings = $menu.Items.Add("设置…")
+  $miSettings.add_Click({ param($s2,$e2) Open-PetUi "settings" })
+  $miQuit = $menu.Items.Add("退出")
+  $miQuit.add_Click({ param($s2,$e2) Close-Pet "菜单退出" })
+  $menu.Show($form, $loc)
+}
+
 $form.add_MouseDown({
   param($s, $e)
   if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-    # 新按下 → 取消待发的单击打招呼（可能正在双击）
+    # 新按下 → 取消待发的单击（可能正在双击）
     $script:clickPending = $false
     if ($script:clickTimer) { $script:clickTimer.Stop() }
     $script:dragOn = $true; $script:dragOff = @($e.X, $e.Y)
@@ -981,6 +1394,7 @@ $form.add_MouseMove({
     $form.Location = New-Object System.Drawing.Point(
       ($form.Left + $e.X - $script:dragOff[0]),
       ($form.Top + $e.Y - $script:dragOff[1]))
+    [void](Clamp-PetWindow -UseCursor)
     # 拖拽方向识别: 用窗体移动方向(鼠标相对窗口坐标在拖动中不稳定)
     $dx = $form.Left - $script:lastFormLeft
     if ($dx -le -2) { $script:dragDir = "left" }
@@ -1000,7 +1414,7 @@ $form.add_MouseUp({
     if ($script:frames[$script:cur]) { $script:curFrame = $frames[$script:cur][0] }
     if ($script:accentMap.ContainsKey($script:cur)) { $script:accent = $script:accentMap[$script:cur] }
     if ($moved -lt 5) {
-      # 单击 vs 双击：单击延迟 400ms 确认；双击直接随机换肤
+      # 单击 vs 双击：单击延迟 400ms 确认；双击打开并激活工作台
       $now = Get-Date
       $gap = 10000.0
       if ($script:lastClickAt) { $gap = ($now - $script:lastClickAt).TotalMilliseconds }
@@ -1008,11 +1422,8 @@ $form.add_MouseUp({
       if ($gap -lt 400) {
         $script:clickPending = $false
         if ($script:clickTimer) { $script:clickTimer.Stop() }
-        $others = @($script:skins | Where-Object { $_ -ne $script:curSkin })
-        if ($others.Count -gt 0) {
-          Switch-Skin ($others | Get-Random)
-          Log "双击随机换肤 -> $script:curSkin"
-        }
+        Open-PetUi "workbench"
+        Log "双击 -> 打开工作台"
       } else {
         $script:clickPending = $true
         if (-not $script:clickTimer) {
@@ -1022,40 +1433,20 @@ $form.add_MouseUp({
             $script:clickTimer.Stop()
             if ($script:clickPending) {
               $script:clickPending = $false
-              Invoke-BalanceClick          # v1.3.0: 单击 -> 查大模型余额
+              Handle-PetClick
             }
           })
         }
         $script:clickTimer.Start()
       }
-    } else { Render-Frame $script:curFrame }
+    } else {
+      [void](Clamp-PetWindow)
+      Save-PetPos
+      if ($script:bubbleText) { try { Update-BubbleDirection } catch {} }
+      Render-Frame $script:curFrame
+    }
   } elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
-    $menu = New-Object System.Windows.Forms.ContextMenuStrip
-    foreach ($k in $cfg.Keys) {
-      $mi = $menu.Items.Add($k)
-      $mi.add_Click({ param($s2,$e2) Set-PetState ($s2.Text -replace '^&','') "" })
-    }
-    $menu.Items.Add("-") | Out-Null
-    # v1.3.0: 余额菜单
-    $miBal = $menu.Items.Add("查询余额")
-    $miBal.add_Click({ param($s2,$e2) Invoke-BalanceClick })
-    $miCfg = $menu.Items.Add("余额配置…")
-    $miCfg.add_Click({ param($s2,$e2) Open-BalanceConfig })
-    $menu.Items.Add("-") | Out-Null
-    # 换皮肤子菜单
-    $skinMenu = $menu.Items.Add("换皮肤 ✦")
-    foreach ($n in $script:skins) {
-      $disp = $script:skinMeta[$n]
-      if (-not $disp) { $disp = $n }
-      $label = if ($n -eq $script:curSkin) { "✓ $disp" } else { $disp }
-      $mi = $skinMenu.DropDownItems.Add($label)
-      $mi.Tag = $n                    # 目录名（真实皮肤 id），点击时经 Tag 传给 Switch-Skin
-      $mi.add_Click({ param($s2,$e2) Switch-Skin ([string]$s2.Tag) })
-    }
-    $menu.Items.Add("-") | Out-Null
-    $quit = $menu.Items.Add("退出")
-    $quit.add_Click({ Close-Pet "菜单退出" })
-    $menu.Show($form, $e.Location)
+    Show-PetContextMenu $e.Location
   }
 })
 
@@ -1063,16 +1454,19 @@ $form.add_KeyDown({ param($s,$e) if ($e.KeyCode -eq "Escape") { Close-Pet "Esc" 
 $form.KeyPreview = $true
 $form.add_FormClosed({
   $script:closing = $true
+  try { Save-PetPos } catch {}
   Log "客户端退出"
   # 收掉退出标记: 标记是壳/启动器写的, 但清理得由自己负责,
   # 否则残留的标记会让下一次启动的桌宠开屏就退
   if ($QuitFile) { try { Remove-Item $QuitFile -Force -ErrorAction SilentlyContinue } catch {} }
+  try { if ($script:petMutex) { $script:petMutex.ReleaseMutex(); $script:petMutex.Dispose() } } catch {}
   try { $gfx.Dispose(); $bmp.Dispose() } catch {}
   try { $script:bubbleFont.Dispose() } catch {}
 })
 
 # ---- 启动 ----
-Log "启动 pet 客户端 v1.3.4 (ParentPid=$ParentPid, 注视半径=${GazeRadius}px)"
+Log "启动 pet 客户端 v1.4.0 (InstanceId=$InstanceId, ParentPid=$ParentPid, StateDir=$StateDir, ResourceDir=$ResourceDir, 注视半径=$($script:gazeRadius)px, 速度=$($script:animSpeed)x, Origin=$script:origin)"
+$script:screenSig = Get-ScreenSignature
 if ($script:balReady) { Log "余额查询: 就绪 ($($script:balProviders.Count) 个供应商) 配置=$script:balConfigPath" }
 else { Log "余额查询: 未配置 -> 期望 $((Join-Path $StateDir 'balance.json')) (点宠物会提示)" }
 # 先抓一张窗口下方底图（此刻桌宠尚未显示, 抓到的就是纯桌面）,
