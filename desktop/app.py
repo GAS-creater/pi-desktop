@@ -12,6 +12,7 @@ pi-desktop 原生壳（Windows）
 """
 from __future__ import annotations
 
+import colorsys
 import ctypes
 import json
 import os
@@ -486,6 +487,47 @@ def _css_color_to_colorref(value):
         return (max(0, min(255, r))) | ((max(0, min(255, g))) << 8) | ((max(0, min(255, b))) << 16)
     except Exception:
         return None
+
+
+def _hsl_to_rgb(h, s, l):
+    r, g, b = colorsys.hls_to_rgb((float(h) % 360) / 360.0, max(0.0, min(100.0, l)) / 100.0, max(0.0, min(100.0, s)) / 100.0)
+    return tuple(int(round(x * 255)) for x in (r, g, b))
+
+
+def _rgb_css(rgb):
+    return "rgb(%d, %d, %d)" % rgb
+
+
+def _resolve_titlebar_from_api():
+    """旧后端（brief 里没有 theme/uiTheme）兜底：读设置与当前主题，按前端同一套 hsl 规则算标题栏颜色。"""
+    try:
+        with urllib.request.urlopen(f"{URL}/api/settings", timeout=1.0) as r:
+            st = (json.loads(r.read().decode("utf-8")) or {}).get("settings") or {}
+        mode = str(st.get("theme") or "").lower()
+        dark = _system_theme_dark() if mode == "system" or not mode else (mode == "dark")
+        active_id = (st.get("themes") or {}).get("active") or ""
+        if active_id:
+            try:
+                with urllib.request.urlopen(f"{URL}/api/themes", timeout=1.0) as r:
+                    data = json.loads(r.read().decode("utf-8")) or {}
+                t = next((x for x in (data.get("list") or []) if x.get("id") == active_id), None)
+                if t:
+                    h = float(t.get("hue") or 220)
+                    sat = float(t.get("sat") or 32)
+                    if dark:
+                        bg = _hsl_to_rgb(h, sat * 0.22, 7.5)
+                        fg = _hsl_to_rgb(h, 14, 94)
+                        border = _hsl_to_rgb(h, sat * 0.26, 22)
+                    else:
+                        bg = _hsl_to_rgb(h, sat * 0.36, 95)
+                        fg = _hsl_to_rgb(h, 22, 13.5)
+                        border = _hsl_to_rgb(h, sat * 0.44, 85.5)
+                    return dark, {"bg": _rgb_css(bg), "fg": _rgb_css(fg), "border": _rgb_css(border)}
+            except Exception:
+                pass
+        return dark, None
+    except Exception:
+        return _system_theme_dark(), None
 
 
 def set_titlebar_theme(win, dark: bool, colors=None):
@@ -1012,6 +1054,17 @@ def _tray_poll_loop() -> None:
                     if _TRAY.get("titlebar_sig") != sig:
                         _TRAY["titlebar_sig"] = sig
                         set_titlebar_theme(win_obj, want_dark)
+                else:
+                    # 兼容旧后端：brief 无主题字段时自行读取 /api/settings + /api/themes（缓存 1s）
+                    now = time.time()
+                    if not _TRAY.get("theme_fallback_at") or now - _TRAY["theme_fallback_at"] > 1.0:
+                        _TRAY["theme_fallback"] = _resolve_titlebar_from_api()
+                        _TRAY["theme_fallback_at"] = now
+                    want_dark, colors = _TRAY.get("theme_fallback") or (_system_theme_dark(), None)
+                    sig = (want_dark, (colors or {}).get("bg"), (colors or {}).get("fg"), (colors or {}).get("border"))
+                    if _TRAY.get("titlebar_sig") != sig:
+                        _TRAY["titlebar_sig"] = sig
+                        set_titlebar_theme(win_obj, want_dark, colors)
 
             boot_id = brief.get("bootId")
             if boot_id != last_boot_id:
