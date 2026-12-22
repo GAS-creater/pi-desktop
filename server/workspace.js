@@ -54,6 +54,16 @@ export function rememberRoot(root) {
   } catch {}
 }
 
+export function forgetRoot(root) {
+  if (!root) return [];
+  const list = recentRoots().filter((r) => r !== root);
+  try {
+    mkdirSync(dirname(RECENT_FILE), { recursive: true });
+    writeFileSync(RECENT_FILE, JSON.stringify({ version: 1, roots: list.slice(0, 20) }, null, 2) + "\n", "utf8");
+  } catch {}
+  return list;
+}
+
 /** 把工作区内相对路径安全解析成绝对路径（禁止越界） */
 export function resolveInside(root, rel = "") {
   const base = resolve(root);

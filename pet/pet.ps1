@@ -1246,6 +1246,14 @@ $pollTimer.add_Tick({
         $j = $raw | ConvertFrom-Json
         if (-not $j.state) { continue }
         $script:lastPoll[$f] = $raw
+        # 上次遗留的陈旧 failed 状态不再回放（避免一开屏/空闲时常驻「出错了」）
+        if ([string]$j.state -eq "failed") {
+          $jts = [long]0; [void][long]::TryParse([string]$j.ts, [ref]$jts)
+          if ($jts -gt 0) {
+            $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $jts
+            if ($ageMs -gt 15000) { continue }
+          }
+        }
         $changed += @{ j = $j; f = $f }
       } catch {}
     }
@@ -1265,10 +1273,11 @@ $pollTimer.add_Tick({
       if ($tsMs -gt 0) { $script:stateTs = [DateTimeOffset]::FromUnixTimeMilliseconds($tsMs).LocalDateTime }
     }
     foreach ($ev in @(Read-PetEvents)) { try { Invoke-PetEvent $ev } catch { Log "事件执行失败: $_" } }
-    # 兜底: 活动状态超过 ttl 没有新状态/心跳就回待机
-    if ($script:stateTs -and $script:stateTtl -gt 0 -and $script:cur -notin @("idle","waiting","failed","waving","jumping")) {
+    # 兜底: 活动状态超过 ttl 没有新状态/心跳就回待机（failed 给更宽限期，避免旧版本扩展遗留常驻报错）
+    if ($script:stateTs -and $script:stateTtl -gt 0 -and $script:cur -notin @("idle","waiting","waving","jumping")) {
       $age = ((Get-Date) - $script:stateTs).TotalSeconds
-      if ($age -gt $script:stateTtl) {
+      $ttlUse = if ($script:cur -eq "failed") { [Math]::Max(30, $script:stateTtl * 2) } else { $script:stateTtl }
+      if ($age -gt $ttlUse) {
         Log ("state TTL 过期 ({0:N1}s) -> idle" -f $age)
         Set-PetState "idle" ""
       }

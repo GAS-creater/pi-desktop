@@ -5,7 +5,7 @@
  *   {"type":"session","version":3,"id":"...","timestamp":"...","cwd":"/home/gas/pi-project"}
  * 之后是 message / model_change / thinking_level_change 等条目。
  */
-import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, openSync, readSync, closeSync, existsSync } from "node:fs";
 import { getTitle } from "./titles.js";
 import { getMeta } from "./sessionmeta.js";
 import { join, basename, dirname } from "node:path";
@@ -120,23 +120,69 @@ export function listSessions({ force = false } = {}) {
   return out;
 }
 
-/** 按项目分组，给前端左栏用 */
-export function groupSessions(sessions) {
+/** 找 cwd 所在的 git 根目录（没有则返回空串） */
+function gitRootOf(cwd) {
+  let dir = String(cwd || "");
+  if (!dir || !dir.startsWith("/")) return "";
+  for (let i = 0; i < 24; i++) {
+    try {
+      if (existsSync(join(dir, ".git"))) return dir;
+    } catch {}
+    const parent = dirname(dir);
+    if (!parent || parent === dir) break;
+    dir = parent;
+  }
+  return "";
+}
+
+/** 把会话 cwd 归并到工作区组键：配置工作区子目录 > git 根 > 原 cwd */
+function resolveGroupCwd(cwd, roots = []) {
+  const raw = cwd || "";
+  if (!raw || raw === "(未知项目)") return raw || "(未知项目)";
+  const clean = raw.replace(/\/+$/, "") || "/";
+  const sorted = [...(roots || [])].filter(Boolean).map((r) => String(r).replace(/\/+$/, "") || "/").sort((a, b) => b.length - a.length);
+  for (const root of sorted) {
+    if (clean === root || clean.startsWith(root === "/" ? "/" : root + "/")) return root;
+  }
+  const git = gitRootOf(clean);
+  if (git) return git;
+  return clean;
+}
+
+/** 按项目/工作区分组，给前端左栏用（含归并、当前工作区、聚合状态） */
+export function groupSessions(sessions, { currentCwd = "", workspaceRoots = [], states = {} } = {}) {
+  const roots = [...(workspaceRoots || []), currentCwd].filter(Boolean);
   const groups = new Map();
   for (const s of sessions) {
-    const key = s.cwd || "(未知项目)";
-    if (!groups.has(key)) groups.set(key, { cwd: key, project: s.project, sessions: [] });
-    groups.get(key).sessions.push(s);
+    const key = resolveGroupCwd(s.cwd, roots) || "(未知项目)";
+    if (!groups.has(key)) groups.set(key, { cwd: key, project: basename(key) || key, sessions: [], mergedFrom: [] });
+    const g = groups.get(key);
+    g.sessions.push(s);
+    const orig = s.cwd || "";
+    if (orig && orig !== key && !g.mergedFrom.includes(orig)) g.mergedFrom.push(orig);
   }
+  const stateRank = { waiting: 4, running: 3, failed: 2, idle: 1 };
   for (const g of groups.values()) {
     g.sessions.sort((a, b) => (b.pinned - a.pinned) || (b.updatedAt - a.updatedAt));
+    g.total = g.sessions.length;
+    g.latestAt = Math.max(0, ...g.sessions.map((s) => Number(s.updatedAt) || 0));
+    let st = null;
+    for (const s of g.sessions) {
+      const raw = states?.[s.id]?.status;
+      let cur = null;
+      if (raw === "waiting") cur = "waiting";
+      else if (raw === "running" || raw === "retrying") cur = "running";
+      else if (raw === "failed" || raw === "interrupted") cur = "failed";
+      if (cur && (!st || stateRank[cur] > stateRank[st])) st = cur;
+    }
+    g.state = st || "idle";
+    g.isCurrent = !!currentCwd && g.cwd === (String(currentCwd).replace(/\/+$/, "") || "/");
   }
   return [...groups.values()].sort((a, b) => {
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
     const ap = a.sessions.some((s) => s.pinned) ? 1 : 0;
     const bp = b.sessions.some((s) => s.pinned) ? 1 : 0;
-    const am = Math.max(...a.sessions.map((s) => s.updatedAt));
-    const bm = Math.max(...b.sessions.map((s) => s.updatedAt));
-    return (bp - ap) || (bm - am);
+    return (bp - ap) || ((b.latestAt || 0) - (a.latestAt || 0));
   });
 }
 

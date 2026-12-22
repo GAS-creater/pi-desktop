@@ -8,6 +8,15 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div id="netBar" class="net-bar" hidden role="status" aria-live="polite"></div>
+<div id="desktopGate" class="desktop-gate" hidden>
+  <div class="desktop-gate-card">
+    <img src="icon.png" alt="">
+    <h1>仅供桌面客户端使用</h1>
+    <p>请从 <b>pi-desktop</b> 桌面应用打开本页面。</p>
+    <p class="desktop-gate-sub">浏览器入口仅用于开发调试（8898 测试实例，或设置 <code>PI_DESK_OPEN=1</code>）。</p>
+  </div>
+</div>
 <div class="app" id="app">
 
   <aside class="sidebar" id="sidebar">
@@ -24,6 +33,7 @@
 
     <div class="search-row">
       <input id="search" type="search" placeholder="搜索会话" autocomplete="off">
+      <button id="onlyCurrentToggle" class="arch-btn" title="只看当前工作区会话">当前</button>
       <button id="archivedToggle" class="arch-btn" title="显示/隐藏已归档会话">归档</button>
     </div>
 
@@ -51,6 +61,27 @@
         </button>
       </div>
     </div>
+
+    <!-- 收起后的图标导航栏 -->
+    <div class="side-rail" id="sideRail" aria-label="快捷导航">
+      <button id="railExpand" class="rail-btn rail-brand" type="button" title="展开侧栏" aria-label="展开侧栏">
+        <img src="icon-64.png" alt="">
+      </button>
+      <div class="rail-sep"></div>
+      <button id="railNewChat" class="rail-btn" type="button" title="新对话" aria-label="新对话"><span class="ico ico-plus" aria-hidden="true"></span></button>
+      <button id="railSearch" class="rail-btn" type="button" title="搜索会话" aria-label="搜索会话"><span class="ico ico-search" aria-hidden="true"></span></button>
+      <div class="rail-sep"></div>
+      <button id="railWorkspace" class="rail-btn" type="button" title="工作区面板" aria-label="工作区面板"><span class="ico ico-panel" aria-hidden="true"></span></button>
+      <button id="railApproval" class="rail-btn" type="button" title="审批中心" aria-label="审批中心"><span class="ico ico-alert" aria-hidden="true"></span></button>
+      <div class="rail-spacer"></div>
+      <button id="railPet" class="rail-btn" type="button" title="桌宠设置" aria-label="桌宠设置">
+        <span class="ico ico-cat" aria-hidden="true"></span>
+      </button>
+      <button id="railSettings" class="rail-btn" type="button" title="设置" aria-label="设置"><span class="ico ico-settings" aria-hidden="true"></span></button>
+      <button id="railTheme" class="rail-btn" type="button" title="切换深浅色" aria-label="切换深浅色">
+        <span class="ico ico-sun" id="railThemeIco" aria-hidden="true"></span>
+      </button>
+    </div>
   </aside>
 
   <div class="resizer v" id="sbResize" title="拖动调整宽度"></div>
@@ -69,7 +100,14 @@
       <button id="wsForwardBtn" class="icon-btn ghost ws-hist-btn" title="下一个工作区" aria-label="前进到下一个工作区" disabled><span class="ico sm ico-arrow-right" aria-hidden="true"></span></button>
       <div class="controls">
         <button id="approvalBtn" class="top-pill warn" title="审批中心：待确认的扩展请求" hidden><span class="ico sm ico-alert" aria-hidden="true"></span><span>待确认</span> <b id="approvalBadge">0</b></button>
-        <span class="conn" id="conn" role="status" aria-live="polite"><i></i><span class="sr-only">连接状态</span></span>
+        <div class="conn-wrap">
+          <button class="conn" id="conn" type="button" role="status" aria-live="polite" title="连接与诊断详情" aria-label="连接状态">
+            <span class="conn-dot svc" id="svcDot"></span>
+            <span class="conn-dot pi" id="piDot"></span>
+            <span class="sr-only">连接状态</span>
+          </button>
+          <div class="conn-pop" id="connPop" hidden></div>
+        </div>
         <button id="workspaceOpenBtn" class="top-pill top-ws-btn" title="打开工作区面板" aria-label="打开工作区面板"><span class="ico sm ico-panel" aria-hidden="true"></span><span>工作区</span></button>
       </div>
     </header>
@@ -114,9 +152,9 @@
             <button id="ctxPopClose" class="icon-btn ghost" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
           </div>
           <div class="ctx-pop-body" id="ctxPopBody"></div>
-          <input id="ctxInstructions" class="text-input" type="text" maxlength="200" placeholder="可选：压缩时希望保留的重点" autocomplete="off">
+          <input id="ctxInstructions" class="text-input" type="text" maxlength="200" placeholder="可选；留空默认保留关键决策、改动、未完成事项与偏好" autocomplete="off">
           <div class="ctx-pop-foot">
-            <span class="muted" id="ctxCompactHint">手动压缩会调用模型生成摘要</span>
+            <span class="muted" id="ctxCompactHint">手动压缩会调用模型生成摘要；默认保留重点</span>
             <button class="btn" id="ctxCompactBtn">压缩上下文</button>
           </div>
         </div>
@@ -172,7 +210,10 @@
           </div>
           <div class="right-tools">
             <span class="kbd-hint">Enter 发送</span>
-            <button id="send" class="send-btn">发送</button>
+            <div class="send-slot">
+              <button id="send" class="send-btn">发送</button>
+              <button id="continueTaskBtn" class="send-btn send-continue" type="button" hidden>继续任务</button>
+            </div>
           </div>
         </div>
       </div>
@@ -254,8 +295,9 @@
       <button class="snav" data-tab="pet"><span class="ico ico-cat" aria-hidden="true"></span><span>桌宠</span></button>
       <button class="snav" data-tab="model"><span class="ico ico-microchip" aria-hidden="true"></span><span>模型</span></button>
       <button class="snav" data-tab="resources"><span class="ico ico-puzzle" aria-hidden="true"></span><span>资源</span></button>
+      <button class="snav" data-tab="diag"><span class="ico ico-activity" aria-hidden="true"></span><span>连接与诊断</span></button>
       <button class="snav" data-tab="about"><span class="ico ico-info" aria-hidden="true"></span><span>关于</span></button>
-      <div class="settings-ver">v1.2.0</div>
+      <div class="settings-ver">v1.3.0</div>
     </nav>
 
     <div class="settings-main">
@@ -506,6 +548,90 @@
           </div>
         </section>
 
+        <!-- 连接与诊断 -->
+        <section class="stab" data-tab="diag" hidden>
+          <h2>连接与诊断</h2>
+          <div class="set-card">
+            <div class="set-block">
+              <div class="set-block-head">链路状态</div>
+              <div class="diag-links" id="diagLinks"><div class="set-val">读取中…</div></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">版本 / 端口</div>
+              <div class="set-ctrl"><span class="mono set-val" id="diagVersion">—</span></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">WSL 发行版</div>
+              <div class="set-ctrl"><span class="set-val" id="diagWsl">—</span></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">日志位置</div>
+              <div class="set-ctrl"><span class="mono set-val" id="diagLogPath">—</span></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">操作</div>
+              <div class="set-ctrl set-btns">
+                <button class="btn ghost" id="diagRecheck">重新检查</button>
+                <button class="btn ghost" id="diagReconnect">立即重连</button>
+                <button class="btn ghost" id="diagRestartPi">重启 pi</button>
+                <button class="btn ghost" id="diagRestartBackend">重启后端</button>
+                <button class="btn ghost" id="diagOpenLogs">打开日志目录</button>
+                <button class="btn" id="diagCopy">复制诊断信息</button>
+              </div>
+            </div>
+            <div class="set-val" id="diagHint"></div>
+          </div>
+          <div class="set-card">
+            <div class="set-block-head">任务卡死自动重载 <span class="muted" id="diagStallState"></span></div>
+            <label class="set-row clickable">
+              <div class="set-label">启用卡死检测（每 15 秒检测一次）</div>
+              <div class="set-ctrl"><input type="checkbox" id="diagStallEnabled" class="set-check"></div>
+            </label>
+            <div class="set-row">
+              <div class="set-label">检测周期</div>
+              <div class="set-ctrl">
+                <select class="mini-select" id="diagStallPeriod">
+                  <option value="5000">5 秒</option>
+                  <option value="10000">10 秒</option>
+                  <option value="15000">15 秒</option>
+                  <option value="30000">30 秒</option>
+                </select>
+              </div>
+            </div>
+            <div class="set-block">
+              <div class="set-block-head">最近卡死 / 重载记录</div>
+              <div class="res-list" id="diagStallHistory"></div>
+            </div>
+          </div>
+          <div class="set-card desktop-card">
+            <div class="set-block-head">桌面端</div>
+            <div class="set-row">
+              <div class="set-label">关闭窗口时</div>
+              <div class="set-ctrl">
+                <div class="seg" id="closeBehaviorSeg">
+                  <button type="button" data-v="exit">退出应用</button>
+                  <button type="button" data-v="tray">最小化到托盘</button>
+                </div>
+              </div>
+            </div>
+            <label class="set-row clickable">
+              <div class="set-label">开机自启</div>
+              <div class="set-ctrl"><input type="checkbox" id="shellAutostart" class="set-check"></div>
+            </label>
+            <label class="set-row clickable">
+              <div class="set-label">全局快捷键 Ctrl+Alt+P 唤起/隐藏窗口</div>
+              <div class="set-ctrl"><input type="checkbox" id="shellHotkey" class="set-check"></div>
+            </label>
+            <div class="set-val" id="shellHint"></div>
+          </div>
+          <div class="set-card">
+            <div class="set-block">
+              <div class="set-block-head">壳端探测历史（最近 20 条）</div>
+              <div class="diag-probes" id="diagProbes"></div>
+            </div>
+          </div>
+        </section>
+
         <!-- 关于 -->
         <section class="stab" data-tab="about" hidden>
           <h2>关于</h2>
@@ -531,7 +657,7 @@
               <div class="set-ctrl"><a href="/workbench.html" class="btn ghost set-link-btn" target="_blank" rel="noopener"><span class="ico sm ico-activity" aria-hidden="true"></span><span>打开状态调试页</span></a></div>
             </div>
           </div>
-          <div class="about-ver">pi-desktop v1.2.0</div>
+          <div class="about-ver">pi-desktop v1.3.0</div>
         </section>
       </div>
       <div class="settings-foot">
@@ -599,6 +725,25 @@
       <input class="text-input" id="dirPickerInput" placeholder="输入目录路径" autocomplete="off">
       <button class="btn ghost" id="dirPickerCancel">取消</button>
       <button class="btn" id="dirPickerPick">选择当前目录</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ===== pi 更新提示 ===== -->
+<div class="overlay" id="piUpdateOverlay" hidden>
+  <div class="modal pi-update-modal" role="dialog" aria-modal="true" aria-labelledby="piUpdateTitle">
+    <header class="modal-head">
+      <h3 id="piUpdateTitle">pi 有新版本可用</h3>
+      <button class="icon-btn ghost" id="piUpdateClose" title="关闭" aria-label="关闭"><span class="ico sm ico-x" aria-hidden="true"></span></button>
+    </header>
+    <div class="modal-body">
+      <p class="pi-update-line">当前版本 <b id="piUpdateCurrent">—</b> → 最新版本 <b id="piUpdateLatest">—</b></p>
+      <p class="muted pi-update-note">是否现在更新 pi？更新完成后会自动重启 pi 使新版本生效。</p>
+      <pre class="pi-update-log" id="piUpdateLog" hidden></pre>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn ghost" id="piUpdateLater">暂不更新</button>
+      <button class="btn" id="piUpdateNow">立即更新</button>
     </footer>
   </div>
 </div>

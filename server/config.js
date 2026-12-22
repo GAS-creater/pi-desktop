@@ -37,6 +37,14 @@ export const DEFAULTS = {
     sidebarCollapsed: false,
     filePanelWidth: 420,
   },
+  stall: {
+    enabled: true,       // 任务卡死自动重载（15s 检测）
+    periodMs: 15000,
+  },
+  sessions: {
+    onlyCurrentWorkspace: false,
+    pinnedSection: false,
+  },
 };
 
 function merge(base, patch) {
@@ -50,18 +58,43 @@ function merge(base, patch) {
 
 let cache = null;
 
+// 主界面三栏的严格宽度范围（与前端 LAYOUT_LIMITS 保持一致）
+export const LAYOUT_LIMITS = {
+  sidebarMin: 150,
+  sidebarMax: 420,
+  sidebarDefault: 268,
+  filePanelMin: 180,
+  filePanelMax: 720,
+  filePanelDefault: 420,
+};
+
+function clampWidth(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function sanitizeSettings(st) {
+  if (!st || typeof st !== "object") return st;
+  if (!st.ui || typeof st.ui !== "object") st.ui = {};
+  st.ui.sidebarWidth = clampWidth(st.ui.sidebarWidth, LAYOUT_LIMITS.sidebarMin, LAYOUT_LIMITS.sidebarMax, LAYOUT_LIMITS.sidebarDefault);
+  st.ui.filePanelWidth = clampWidth(st.ui.filePanelWidth, LAYOUT_LIMITS.filePanelMin, LAYOUT_LIMITS.filePanelMax, LAYOUT_LIMITS.filePanelDefault);
+  st.ui.sidebarCollapsed = !!st.ui.sidebarCollapsed;
+  return st;
+}
+
 export function getSettings() {
   if (cache) return cache;
   let saved = {};
   try {
     if (existsSync(FILE)) saved = JSON.parse(readFileSync(FILE, "utf8"));
   } catch {}
-  cache = merge(DEFAULTS, saved);
+  cache = sanitizeSettings(merge(DEFAULTS, saved));
   return cache;
 }
 
 export function saveSettings(patch) {
-  const next = merge(getSettings(), patch || {});
+  const next = sanitizeSettings(merge(getSettings(), patch || {}));
   cache = next;
   try {
     mkdirSync(DIR, { recursive: true });

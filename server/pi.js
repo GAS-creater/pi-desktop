@@ -18,15 +18,20 @@ export class PiSession extends EventEmitter {
   #pending = new Map();
   #started = false;
   #stopping = false;
+  #startTimeoutMs = 15000;
 
-  constructor({ cwd = process.cwd(), piPath = "pi", args = [], env = {} } = {}) {
+  constructor({ cwd = process.cwd(), piPath = "pi", args = [], env = {}, sessionPath = "", startTimeoutMs = 15000 } = {}) {
     super();
     this.cwd = cwd;
     this.piPath = piPath;
-    this.baseArgs = args;
+    const base = [...args];
+    if (sessionPath && !base.includes("--session")) base.push("--session", sessionPath);
+    this.baseArgs = base;
+    this.sessionPath = sessionPath || "";
     this.extraEnv = env;
     this.alive = false;
     this.uiRequests = new Map(); // id -> request，等前端回 extension_ui_response
+    this.#startTimeoutMs = startTimeoutMs;
   }
 
   get pid() { return this.#proc?.pid || null; }
@@ -47,6 +52,12 @@ export class PiSession extends EventEmitter {
       const text = chunk.toString("utf8").trim();
       if (text) this.emit("stderr", text);
     });
+    if (this.#proc.stdin) {
+      // 子进程挂掉/关闭管道后再写 stdin 会抛 EPIPE；必须兜住，否则整个后端会崩
+      this.#proc.stdin.on("error", (err) => {
+        this.emit("stdin_error", err);
+      });
+    }
     this.#proc.on("exit", (code, signal) => {
       this.alive = false;
       for (const { reject } of this.#pending.values()) {
@@ -57,8 +68,15 @@ export class PiSession extends EventEmitter {
     });
     this.#proc.on("error", (err) => this.emit("fatal", err));
 
-    // 探活：拿到 get_state 才算就绪
-    const state = await this.command("get_state");
+    // 探活：拿到 get_state 才算就绪（15s 超时，避免启动永久挂起）
+    let state;
+    try {
+      state = await this.command("get_state", {}, this.#startTimeoutMs);
+    } catch (err) {
+      this.alive = false;
+      this.emit("start_timeout", err);
+      throw err;
+    }
     this.alive = true;
     this.emit("ready", state);
     return state;
@@ -86,12 +104,14 @@ export class PiSession extends EventEmitter {
   #dispatch(rec) {
     if (rec.type === "response") {
       const p = this.#pending.get(rec.id);
+      let ms = 0;
       if (p) {
+        ms = Date.now() - (p.since || Date.now());
         this.#pending.delete(rec.id);
         if (rec.success) p.resolve(rec.data);
         else p.reject(new Error(rec.error || `命令 ${rec.command} 失败`));
       }
-      this.emit("response", rec);
+      this.emit("response", rec, ms);
       return;
     }
     if (rec.type === "extension_ui_request") {
@@ -104,26 +124,58 @@ export class PiSession extends EventEmitter {
 
   /** 发一条命令，等它的 response */
   command(type, payload = {}, timeoutMs = 30000) {
-    if (!this.#proc || this.#proc.killed) {
+    const proc = this.#proc;
+    if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) {
       return Promise.reject(new Error("pi 进程未运行"));
     }
     // get_state 本身就是就绪探针；其余命令在就绪前直接拒绝，避免首屏请求挂到超时
     if (this.#started && !this.alive && type !== "get_state") {
       return Promise.reject(new Error("pi 正在启动，请稍候"));
     }
+    const stdin = proc.stdin;
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      const err = new Error("pi stdin 不可写");
+      this.emit("stdin_error", err);
+      return Promise.reject(err);
+    }
     const id = `c${++this.#seq}`;
     const rec = { id, type, ...payload };
     return new Promise((resolve, reject) => {
+      const startedAt = Date.now();
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reject(new Error(`命令 ${type} 超时 (${timeoutMs}ms)`));
       }, timeoutMs);
+      const finish = (fn, v) => { clearTimeout(timer); this.#pending.delete(id); fn(v); };
       this.#pending.set(id, {
-        resolve: (v) => { clearTimeout(timer); resolve(v); },
-        reject: (e) => { clearTimeout(timer); reject(e); },
+        type,
+        timeoutMs,
+        since: startedAt,
+        resolve: (v) => finish(resolve, v),
+        reject: (e) => finish(reject, e),
       });
-      this.#proc.stdin.write(JSON.stringify(rec) + "\n");
+      try {
+        stdin.write(JSON.stringify(rec) + "\n", (err) => {
+          if (!err) return;
+          const p = this.#pending.get(id);
+          if (!p) return;
+          this.#pending.delete(id);
+          clearTimeout(timer);
+          this.emit("stdin_error", err);
+          p.reject(new Error(`pi stdin 写入失败: ${err.message}`));
+        });
+      } catch (e) {
+        this.#pending.delete(id);
+        clearTimeout(timer);
+        this.emit("stdin_error", e);
+        reject(new Error(`pi stdin 写入失败: ${e.message}`));
+      }
     });
+  }
+
+  /** 当前挂起命令（卡死检测用来豁免 compact / bash 等自带超时的长命令） */
+  pendingCommands() {
+    return [...this.#pending.values()].map((p) => ({ type: p.type, timeoutMs: p.timeoutMs, since: p.since }));
   }
 
   // ---- 常用命令封装 ----
@@ -159,26 +211,52 @@ export class PiSession extends EventEmitter {
   /** 回应扩展 UI 请求（确认框 / 选择框） */
   respondUi(id, payload) {
     if (!this.#proc) return false;
+    const stdin = this.#proc.stdin;
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      this.emit("stdin_error", new Error("pi stdin 不可写"));
+      return false;
+    }
     this.uiRequests.delete(id);
-    this.#proc.stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
+    try {
+      stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
+    } catch (e) {
+      this.emit("stdin_error", e);
+      return false;
+    }
     return true;
   }
 
-  /** 优雅关闭：先关 stdin，等它自己退出 */
-  async stop(graceMs = 8000) {
-    if (!this.#proc || this.#stopping) return;
-    this.#stopping = true;
+  /** 优雅关闭：先关 stdin（2s），未退再 SIGTERM，2s 后 SIGKILL */
+  async stop(graceMs = 2000) {
     const proc = this.#proc;
-    try { proc.stdin.end(); } catch {}
+    if (!proc || this.#stopping) return;
+    this.#stopping = true;
+    try { proc.stdin?.end(); } catch {}
     await new Promise((resolve) => {
-      const t = setTimeout(() => {
+      let done = false;
+      let t1 = null;
+      let t2 = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (t1) clearTimeout(t1);
+        if (t2) clearTimeout(t2);
+        resolve();
+      };
+      t1 = setTimeout(() => {
         try { proc.kill("SIGTERM"); } catch {}
-        setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} resolve(); }, 2000);
+        t2 = setTimeout(() => {
+          try { proc.kill("SIGKILL"); } catch {}
+          finish();
+        }, 2000);
+        t2.unref?.();
       }, graceMs);
-      proc.once("exit", () => { clearTimeout(t); resolve(); });
-      if (proc.exitCode !== null) { clearTimeout(t); resolve(); }
+      t1.unref?.();
+      proc.once("exit", finish);
+      if (proc.exitCode !== null || proc.signalCode !== null || proc.killed) finish();
     });
     this.#proc = null;
     this.#started = false;
+    this.#stopping = false;
   }
 }

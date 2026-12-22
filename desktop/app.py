@@ -16,12 +16,17 @@ import colorsys
 import ctypes
 import json
 import os
+import secrets
+import shlex
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
+
+APP_VERSION = "1.3.0"
 
 # 必须在任何窗口创建前声明 DPI 感知，否则 Windows 会按 125% 缩放虚拟化坐标，
 # 导致 pywebview 按 1920x1080 算居中、实际窗口跑出 1536x864 的屏幕外。
@@ -51,12 +56,117 @@ APP_DIR = os.environ.get("PI_DESK_APPDIR") or os.path.join(
 )
 GEOM_FILE = os.path.join(APP_DIR, "window.json")
 LOG_FILE = os.path.join(APP_DIR, "app.log")
+TOKEN_FILE = os.path.join(APP_DIR, "auth.token" if PORT == 8900 else f"auth-{PORT}.token")
+SHELL_SETTINGS_FILE = os.path.join(APP_DIR, "shell-settings.json")
 DEFAULT_W, DEFAULT_H = 1280, 800
 MIN_W, MIN_H = 960, 620   # 和 create_window 的 min_size 一致
 
 BOOT_AT = time.time()
 BACKEND_READY = threading.Event()
 BACKEND_ERROR = None
+
+PROBE_LOCK = threading.Lock()
+PROBES = []          # 最近 20 条探测记录 {at, ok, latencyMs, reason, detail}
+PROBES_MAX = 20
+
+SHELL_SETTINGS = {"closeBehavior": "exit", "autostart": False, "hotkey": False}
+_SETTINGS_LOCK = threading.Lock()
+_SHELL_API = None
+
+# 壳侧已知的最新后端状态（供诊断面板展示）
+BACKEND_DIAG = {"state": "starting", "reason": None, "lastProbeAt": 0, "oldBackend": False}
+
+
+def load_or_create_token() -> str:
+    """首次运行生成 32 字节随机 token 并持久化；重启复用，保证复用常驻后端时 token 一致。"""
+    try:
+        if os.path.exists(TOKEN_FILE):
+            raw = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+            if len(raw) >= 32:
+                return raw
+    except Exception:
+        pass
+    token = secrets.token_hex(32)
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write(token)
+        try:
+            os.chmod(TOKEN_FILE, 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            print("[pi-desktop] 写入 auth.token 失败（本次进程仍使用内存 token）:", e, flush=True)
+        except Exception:
+            pass
+    return token
+
+
+TOKEN = load_or_create_token()
+
+
+def auth_headers(extra=None):
+    h = {"X-Pi-Desk-Token": TOKEN}
+    if extra:
+        h.update(extra)
+    return h
+
+
+def load_shell_settings():
+    try:
+        if os.path.exists(SHELL_SETTINGS_FILE):
+            raw = json.load(open(SHELL_SETTINGS_FILE, "r", encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in ("closeBehavior", "autostart", "hotkey"):
+                    if k in raw:
+                        SHELL_SETTINGS[k] = raw[k]
+    except Exception:
+        pass
+    if SHELL_SETTINGS.get("closeBehavior") not in ("exit", "tray"):
+        SHELL_SETTINGS["closeBehavior"] = "exit"
+
+
+def save_shell_settings():
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = SHELL_SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(SHELL_SETTINGS, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SHELL_SETTINGS_FILE)
+    except Exception as e:
+        log("保存壳设置失败:", e)
+
+
+load_shell_settings()
+
+
+def urlopen_json(path_or_url, timeout=1.5, headers=None):
+    url = path_or_url if str(path_or_url).startswith("http") else f"{URL}{path_or_url}"
+    req = urllib.request.Request(url, headers=headers if headers is not None else auth_headers())
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8"))
+
+
+def record_probe(ok, latency_ms, reason="ok", detail=""):
+    rec = {
+        "at": int(time.time() * 1000),
+        "ok": bool(ok),
+        "latencyMs": int(latency_ms),
+        "reason": reason,
+        "detail": (detail or "")[:200],
+    }
+    with PROBE_LOCK:
+        PROBES.append(rec)
+        if len(PROBES) > PROBES_MAX:
+            del PROBES[:-PROBES_MAX]
+    BACKEND_DIAG["lastProbeAt"] = rec["at"]
+    return rec
+
+
+def recent_probes():
+    with PROBE_LOCK:
+        return list(PROBES)
 
 SPLASH_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -142,23 +252,53 @@ def log(*args):
         pass
 
 
-def healthy(timeout=1.5) -> bool:
-    """探本地服务：必须返回 pi-desktop 自己的健康标记才算健康（防止端口被别的程序占了误判）。"""
+CREATE_NO_WINDOW = 0x08000000
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+BACKEND_STAGE = "检查本地服务"
+
+
+def port_open(timeout=0.35) -> bool:
+    """快速探端口：后端没起来时 urllib 在 Windows 上要等 1-2 秒，直接连 TCP 更快。"""
     try:
-        with urllib.request.urlopen(f"{URL}/api/health", timeout=timeout) as r:
-            if r.status != 200:
-                return False
-            try:
-                data = json.loads(r.read().decode("utf-8"))
-            except Exception:
-                return False
-            if not data.get("ok"):
-                return False
-            # 兼容旧后端（没有 app 字段）和新后端
-            app_mark = data.get("app")
-            return app_mark in (None, "", "pi-desktop")
-    except Exception:
+        with socket.create_connection((HOST, PORT), timeout=timeout):
+            return True
+    except OSError:
         return False
+
+
+def probe_health_once(timeout=1.5):
+    """返回 (ok, reason, detail, latency_ms)。"""
+    t0 = time.time()
+    try:
+        status, data = urlopen_json("/api/health", timeout=timeout, headers={})
+        lat = int((time.time() - t0) * 1000)
+        if status == 200 and isinstance(data, dict) and data.get("ok") and data.get("app") in (None, "", "pi-desktop"):
+            return True, "online", str(data.get("version") or ""), lat
+        return False, "foreign_response", f"HTTP {status} " + json.dumps(data, ensure_ascii=False)[:120], lat
+    except urllib.error.HTTPError as e:
+        lat = int((time.time() - t0) * 1000)
+        body = ""
+        try:
+            body = e.read(160).decode("utf-8", "replace")
+        except Exception:
+            pass
+        return False, "foreign_response", f"HTTP {e.code} {body[:120]}", lat
+    except Exception as e:
+        lat = int((time.time() - t0) * 1000)
+        msg = str(e)
+        is_timeout = isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)) \
+            or "timed out" in msg.lower() or "timeout" in msg.lower()
+        if is_timeout:
+            return False, "http_timeout", msg[:160], lat
+        if port_open(0.25):
+            return False, "foreign_response", msg[:160], lat
+        return False, "tcp_refused", msg[:160], lat
+
+
+def healthy(timeout=1.5) -> bool:
+    """探本地服务：必须返回 pi-desktop 自己的健康标记才算健康。"""
+    ok, _reason, _detail, _lat = probe_health_once(timeout=timeout)
+    return ok
 
 
 def probe_foreign(timeout=1.2) -> str:
@@ -171,37 +311,137 @@ def probe_foreign(timeout=1.2) -> str:
         return str(e)
 
 
-def port_open(timeout=0.35) -> bool:
-    """快速探端口：后端没起来时 urllib 在 Windows 上要等 1-2 秒，直接连 TCP 更快。"""
+def probe_and_record(timeout=1.2):
+    ok, reason, detail, lat = probe_health_once(timeout=timeout)
+    rec = record_probe(ok, lat, reason, detail)
+    if ok:
+        BACKEND_DIAG.update({"state": "online", "reason": None})
+    elif reason == "foreign_response":
+        BACKEND_DIAG.update({"state": "foreign", "reason": "foreign_response"})
+    elif reason == "http_timeout":
+        BACKEND_DIAG.update({"state": "degraded", "reason": "http_timeout"})
+    else:
+        BACKEND_DIAG.update({"state": "offline", "reason": reason})
+    return ok, rec
+
+
+def _decode_wsl(raw: bytes) -> str:
+    if not raw:
+        return ""
+    if b"\x00" in raw:
+        try:
+            return raw.decode("utf-16-le", "ignore")
+        except Exception:
+            pass
     try:
-        with socket.create_connection((HOST, PORT), timeout=timeout):
-            return True
-    except OSError:
-        return False
+        return raw.decode("utf-8", "ignore")
+    except Exception:
+        return raw.decode("gbk", "ignore")
+
+
+def _run_wsl_bash(inner: str, timeout=3.0):
+    try:
+        p = subprocess.run(
+            ["wsl.exe", "-d", DISTRO, "-u", WSL_USER, "--", "bash", "-lc", inner],
+            capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW,
+        )
+        return p.returncode, _decode_wsl(p.stdout or b""), _decode_wsl(p.stderr or b"")
+    except Exception as e:
+        return -1, "", str(e)
+
+
+def classify_wsl():
+    """诊断 WSL 发行版状态：running / starting / stopped / unavailable。"""
+    try:
+        p = subprocess.run(
+            ["wsl.exe", "-l", "-v"],
+            capture_output=True, timeout=3.0, creationflags=CREATE_NO_WINDOW,
+        )
+        out = _decode_wsl(p.stdout or b"") + "\n" + _decode_wsl(p.stderr or b"")
+        if p.returncode != 0 or "no installed distributions" in out.lower() or "未安装" in out:
+            return {"state": "unavailable", "detail": (out.strip() or f"wsl.exe exit {p.returncode}")[:160]}
+        target_state = None
+        for line in out.splitlines():
+            line = line.strip().lstrip("*").strip()
+            if not line:
+                continue
+            parts = line.split()
+            if not parts:
+                continue
+            name = parts[0]
+            state = parts[1] if len(parts) > 1 else ""
+            if name.lower() == DISTRO.lower() or name.lower().startswith(DISTRO.lower()):
+                target_state = state
+                break
+        if target_state is None:
+            return {"state": "unavailable", "detail": f"未找到发行版 {DISTRO}"}
+        st = target_state.lower()
+        if st == "running":
+            return {"state": "running", "detail": target_state}
+        if st in ("starting", "installing", "converting", "uninstalling", "updating"):
+            return {"state": "starting", "detail": target_state}
+        return {"state": "stopped", "detail": target_state}
+    except Exception as e:
+        return {"state": "unavailable", "detail": str(e)[:160]}
+
+
+def _read_backend_pid():
+    rc, out, _err = _run_wsl_bash(f"cat ~/.config/pi-desktop/server-{PORT}.pid 2>/dev/null", timeout=2.5)
+    if rc != 0:
+        return None
+    for line in out.strip().splitlines():
+        try:
+            return int(line.strip())
+        except Exception:
+            continue
+    return None
+
+
+def _backend_cmdline(pid: int) -> str:
+    rc, out, _err = _run_wsl_bash(f"tr '\\0' ' ' < /proc/{int(pid)}/cmdline 2>/dev/null", timeout=2.5)
+    return out.strip() if rc == 0 else ""
+
+
+def stop_stale_backend():
+    """端口通但健康检查超时：按 pid 文件校验 cmdline 后清理僵死后端，绝不盲杀别的进程。"""
+    pid = _read_backend_pid()
+    if not pid:
+        return False, "no_pid"
+    cmd = _backend_cmdline(pid)
+    if "server/index.js" not in cmd or f"--port {PORT}" not in cmd:
+        return False, f"pid {pid} cmdline 不匹配: {cmd[:100]}"
+    log(f"清理僵死后端 pid={pid}（cmd={cmd[:80]}）")
+    _run_wsl_bash(f"kill -TERM {pid} 2>/dev/null", timeout=2.0)
+    time.sleep(2.0)
+    _run_wsl_bash(f"kill -KILL {pid} 2>/dev/null", timeout=2.0)
+    for _ in range(8):
+        if not port_open(0.25):
+            break
+        time.sleep(0.35)
+    global _server_proc
+    try:
+        if _server_proc is not None and _server_proc.poll() is None:
+            _server_proc.terminate()
+    except Exception:
+        pass
+    return True, f"killed {pid}"
 
 
 _server_proc = None
 
-CREATE_NO_WINDOW = 0x08000000
-CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+def server_proc_alive() -> bool:
+    return _server_proc is not None and _server_proc.poll() is None
 
 
 def start_server() -> bool:
-    """在 Ubuntu 里跑 node server。
-
-    坑 1：不能 `setsid nohup node ... &` 后让 wsl.exe 立刻退出 —— WSL2 在这种
-    无人持有的会话结束后会回收整个发行版（vmIdleTimeout），node 跟着被杀。
-    这里改成让 wsl.exe 前台跑 node，由它一直持有会话；壳退出后 wsl.exe
-    依然存活，所以后端也一直在（下次打开直接复用）。
-
-    坑 2：Win11 默认终端是 Windows Terminal，wsl.exe 默认会在任务栏开一个
-    PseudoConsoleWindow。STARTF_USESHOWWINDOW + SW_HIDE 可以让它不显示。
-
-    坑 3：PyInstaller 若把子进程放进 job 对象，壳退出时可能把 wsl.exe 一起
-    带走，所以优先 CREATE_BREAKAWAY_FROM_JOB；不允许 breakaway 时再退回。
-    """
-    global _server_proc
-    inner = f"cd {WSL_DIR} && exec node server/index.js --port {PORT}"
+    """在 Ubuntu 里跑 node server（带 PI_DESK_TOKEN；已有拉起中的进程不重复 spawn）。"""
+    global _server_proc, BACKEND_STAGE
+    if server_proc_alive():
+        log("已有拉起中的服务进程，不重复 spawn")
+        return True
+    BACKEND_STAGE = "正在启动 WSL 后端"
+    inner = f"cd {shlex.quote(WSL_DIR)} && PI_DESK_TOKEN={shlex.quote(TOKEN)} exec node server/index.js --port {PORT}"
     cmd = ["wsl.exe", "-d", DISTRO, "-u", WSL_USER, "--", "bash", "-lc", inner]
 
     startupinfo = subprocess.STARTUPINFO()
@@ -230,27 +470,50 @@ def start_server() -> bool:
 
 def ensure_backend(deadline_s: float = 60.0) -> bool:
     """确保 WSL 里的 node 服务可用；成功置 BACKEND_READY 并返回 True。"""
-    global BACKEND_ERROR
+    global BACKEND_ERROR, BACKEND_STAGE
     try:
-        if port_open():
-            if healthy():
-                log("后端已在运行，直接复用")
-                BACKEND_ERROR = None
-                BACKEND_READY.set()
-                return True
-            info = probe_foreign()
-            log(f"端口 {PORT} 有响应但不是 pi-desktop 健康服务（{info}），尝试重新拉起")
-        else:
-            log(f"端口 {PORT} 未监听，尝试拉起")
+        ok, rec = probe_and_record(timeout=1.5)
+        if ok:
+            log("后端已在运行，直接复用")
+            BACKEND_ERROR = None
+            BACKEND_READY.set()
+            return True
+        reason = rec.get("reason")
+        if reason == "tcp_refused":
+            BACKEND_STAGE = "检查 WSL 状态"
+            wsl = classify_wsl()
+            if wsl["state"] == "unavailable":
+                BACKEND_ERROR = f"WSL 不可用（{wsl['detail']}）"
+                log(BACKEND_ERROR)
+                return False
+            if wsl["state"] == "starting":
+                BACKEND_ERROR = f"WSL 发行版启动中（{wsl.get('detail')}）"
+                log(BACKEND_ERROR)
+                return False
+            log(f"端口 {PORT} 未监听（WSL={wsl['state']}），尝试拉起")
+        elif reason == "http_timeout":
+            BACKEND_STAGE = "清理僵死后端"
+            log("端口通但健康检查超时，按 pid 文件校验后清理僵死后端")
+            stopped, detail = stop_stale_backend()
+            log("僵死后端清理:", detail)
+            BACKEND_STAGE = "正在启动 WSL 后端"
+        elif reason == "foreign_response":
+            BACKEND_ERROR = f"端口 {PORT} 被其他程序占用（{rec.get('detail')}）"
+            log(BACKEND_ERROR)
+            return False
         if not start_server():
             BACKEND_ERROR = "拉起 WSL 后端失败（检查 WSL / wsl.exe 是否可用）"
             log(BACKEND_ERROR)
             return False
         deadline = time.time() + deadline_s
         while time.time() < deadline:
-            if healthy():
+            ok2, reason2, detail2, lat2 = probe_health_once(timeout=1.0)
+            if ok2:
+                record_probe(True, lat2, "online", detail2)
+                BACKEND_DIAG.update({"state": "online", "reason": None})
                 log(f"后端已就绪（{time.time() - BOOT_AT:.1f}s）")
                 BACKEND_ERROR = None
+                BACKEND_STAGE = "载入界面"
                 BACKEND_READY.set()
                 return True
             time.sleep(0.4)
@@ -274,25 +537,37 @@ def set_splash(win, text, hint=""):
 
 
 def boot_worker(win):
-    """splash 显示期间的后台任务：等后端（失败自动重试）-> 切到正式页面。"""
+    """splash 显示期间的后台任务：等后端（失败按 3/5/10/20s 退避重试）-> 切到正式页面。"""
     last = None
     round_no = 1
+    backoff = [3.0, 5.0, 10.0, 20.0]
     while not BACKEND_READY.is_set():
         if BACKEND_ERROR:
-            # 不放弃：WSL 刚重启/端口被占时自动重试，用户不用关窗口
-            set_splash(win, "连接失败，正在自动重试…", f"{BACKEND_ERROR}（第 {round_no} 次重试）")
-            log("后端未就绪，3 秒后重试:", BACKEND_ERROR)
+            wait_s = backoff[min(round_no - 1, len(backoff) - 1)]
+            stage = BACKEND_STAGE or "连接失败"
+            set_splash(win, f"{stage}，正在自动重试…", f"{BACKEND_ERROR}（第 {round_no} 次重试，{int(wait_s)}s 后）")
+            log(f"后端未就绪，{wait_s:.0f} 秒后重试:", BACKEND_ERROR)
             round_no += 1
-            time.sleep(3.0)
-            ensure_backend()
+            t_end = time.time() + wait_s
+            while time.time() < t_end and not BACKEND_READY.is_set():
+                time.sleep(0.35)
+            if not BACKEND_READY.is_set():
+                ensure_backend()
             continue
         elapsed = time.time() - BOOT_AT
         if elapsed < 1.0:
             msg, hint = "检查本地服务…", f"127.0.0.1:{PORT}"
+        elif BACKEND_STAGE and BACKEND_STAGE != "检查本地服务":
+            msg, hint = BACKEND_STAGE + "…", f"127.0.0.1:{PORT}"
         elif elapsed < 8:
             msg, hint = "正在启动 WSL 后端…", "冷启动时 WSL / node 需要几秒"
         else:
             msg, hint = "等待本地服务响应…", f"已等待 {int(elapsed)} 秒"
+        wsl_state = (BACKEND_DIAG.get("reason") or "")
+        if wsl_state == "wsl_starting":
+            msg, hint = "WSL 启动中，请稍候…", "发行版正在启动，稍后会自动连接"
+        elif wsl_state == "foreign_response":
+            msg, hint = "端口被占用", f"127.0.0.1:{PORT} 被其他程序占用，等待处理"
         if (msg, hint) != last:
             set_splash(win, msg, hint)
             last = (msg, hint)
@@ -300,7 +575,7 @@ def boot_worker(win):
 
     log(f"载入前端（{time.time() - BOOT_AT:.1f}s）")
     try:
-        win.load_url(URL)
+        win.load_url(URL + "/#t=" + TOKEN)
         start_watchdog(win)
     except Exception as e:
         log("载入前端失败:", e)
@@ -334,18 +609,29 @@ RECOVERED_JS = r"""
 
 
 def start_watchdog(win):
-    """窗口加载后持续探活：服务挂了给出页内提示并自动拉回后端。"""
+    """窗口加载后持续探活：维护探测历史 + 分级自愈（WSL 诊断 / 僵死清理 / 退避）。"""
     def loop():
         fails = 0
         warned = False
+        backoff_idx = 0
+        backoff = [3.0, 5.0, 10.0, 20.0]
+        notified_down = False
+        probe_interval = 4.0
+        global BACKEND_ERROR, BACKEND_STAGE
         while True:
-            time.sleep(4.0)
-            if healthy(timeout=1.2):
+            time.sleep(probe_interval)
+            probe_interval = 4.0
+            ok, rec = probe_and_record(timeout=1.2)
+            if ok:
                 fails = 0
+                backoff_idx = 0
+                notified_down = False
                 if warned:
                     warned = False
                     log("本地服务已恢复")
                     try: win.evaluate_js(RECOVERED_JS)
+                    except Exception: pass
+                    try: _tray_balloon("pi desktop", "本地服务已恢复", "info", ("workbench", None))
                     except Exception: pass
                 continue
             fails += 1
@@ -353,30 +639,92 @@ def start_watchdog(win):
                 continue
             if not warned:
                 warned = True
-                log("检测到本地服务断开，开始自动重连")
+                log(f"检测到本地服务断开（{rec.get('reason')}），开始自动重连")
                 try: win.evaluate_js(RECONNECT_JS)
                 except Exception: pass
-            # 后端可能进程没了（WSL 重启等）：重新拉起；已有进程在跑时 ensure_backend 会直接复用
+            if not notified_down:
+                notified_down = True
+                try:
+                    _tray_balloon("pi desktop", "与本地服务断开，正在自动重试…", "warning", ("workbench", None))
+                except Exception: pass
+            reason = rec.get("reason")
             try:
-                if port_open() and healthy(timeout=1.0):
-                    continue
-                if BACKEND_ERROR is None or not port_open():
-                    start_server()
-                deadline = time.time() + 20
-                ok = False
-                while time.time() < deadline:
+                if reason == "foreign_response":
+                    BACKEND_ERROR = f"端口 {PORT} 被其他程序占用（{rec.get('detail')}）"
+                    BACKEND_STAGE = "端口被占用"
+                    log(BACKEND_ERROR)
+                elif reason == "tcp_refused":
+                    BACKEND_STAGE = "检查 WSL 状态"
+                    wsl = classify_wsl()
+                    if wsl["state"] == "unavailable":
+                        BACKEND_DIAG["reason"] = "wsl_unavailable"
+                        BACKEND_ERROR = f"WSL 不可用（{wsl['detail']}）"
+                        log(BACKEND_ERROR)
+                    elif wsl["state"] == "starting":
+                        BACKEND_DIAG["reason"] = "wsl_starting"
+                        BACKEND_ERROR = f"WSL 发行版启动中（{wsl.get('detail')}）"
+                        log(BACKEND_ERROR)
+                    else:
+                        BACKEND_DIAG["reason"] = "tcp_refused"
+                        log(f"端口 {PORT} 未监听，重新拉起（WSL={wsl['state']}）")
+                        start_server()
+                        deadline = time.time() + 20
+                        while time.time() < deadline:
+                            ok3, r3, d3, l3 = probe_health_once(timeout=1.0)
+                            if ok3:
+                                record_probe(True, l3, "online", d3)
+                                BACKEND_DIAG.update({"state": "online", "reason": None})
+                                break
+                            time.sleep(0.5)
+                        if healthy(timeout=1.0):
+                            log("本地服务重连成功")
+                            warned = False
+                            fails = 0
+                            backoff_idx = 0
+                            notified_down = False
+                            BACKEND_ERROR = None
+                            try: win.evaluate_js(RECOVERED_JS)
+                            except Exception: pass
+                            continue
+                elif reason == "http_timeout":
+                    BACKEND_STAGE = "清理僵死后端"
+                    stopped, detail = stop_stale_backend()
+                    log("僵死后端清理:", detail)
+                    if stopped:
+                        start_server()
+                        deadline = time.time() + 20
+                        while time.time() < deadline:
+                            ok4, r4, d4, l4 = probe_health_once(timeout=1.0)
+                            if ok4:
+                                record_probe(True, l4, "online", d4)
+                                BACKEND_DIAG.update({"state": "online", "reason": None})
+                                break
+                            time.sleep(0.5)
                     if healthy(timeout=1.0):
-                        ok = True
-                        break
-                    time.sleep(0.5)
-                if ok:
-                    log("本地服务重连成功")
+                        log("本地服务重连成功")
+                        warned = False
+                        fails = 0
+                        backoff_idx = 0
+                        notified_down = False
+                        BACKEND_ERROR = None
+                        try: win.evaluate_js(RECOVERED_JS)
+                        except Exception: pass
+                        continue
+                    BACKEND_ERROR = f"端口 {PORT} 健康检查超时（{detail}）"
+                if healthy(timeout=1.0):
                     warned = False
                     fails = 0
+                    backoff_idx = 0
+                    notified_down = False
+                    BACKEND_ERROR = None
                     try: win.evaluate_js(RECOVERED_JS)
                     except Exception: pass
+                    continue
             except Exception as e:
                 log("自动重连异常:", e)
+            wait_s = backoff[min(backoff_idx, len(backoff) - 1)]
+            backoff_idx += 1
+            probe_interval = wait_s
     threading.Thread(target=loop, name="backend-watchdog", daemon=True).start()
 
 
@@ -501,15 +849,15 @@ def _rgb_css(rgb):
 def _resolve_titlebar_from_api():
     """旧后端（brief 里没有 theme/uiTheme）兜底：读设置与当前主题，按前端同一套 hsl 规则算标题栏颜色。"""
     try:
-        with urllib.request.urlopen(f"{URL}/api/settings", timeout=1.0) as r:
-            st = (json.loads(r.read().decode("utf-8")) or {}).get("settings") or {}
+        _status, data = urlopen_json("/api/settings", timeout=1.0)
+        st = (data or {}).get("settings") or {}
         mode = str(st.get("theme") or "").lower()
         dark = _system_theme_dark() if mode == "system" or not mode else (mode == "dark")
         active_id = (st.get("themes") or {}).get("active") or ""
         if active_id:
             try:
-                with urllib.request.urlopen(f"{URL}/api/themes", timeout=1.0) as r:
-                    data = json.loads(r.read().decode("utf-8")) or {}
+                _status, data = urlopen_json("/api/themes", timeout=1.0)
+                data = data or {}
                 t = next((x for x in (data.get("list") or []) if x.get("id") == active_id), None)
                 if t:
                     h = float(t.get("hue") or 220)
@@ -798,6 +1146,11 @@ NIF_STATE = 0x8
 
 MENU_SHOW = 1001
 MENU_EXIT = 1002
+MENU_NEW = 1003
+MENU_APPROVAL = 1004
+WM_HOTKEY = 0x0312
+HOTKEY_ID = 1
+WM_TRAY_REAPPLY_HOTKEY = WM_APP + 21
 
 _TRAY = {
     "hwnd": None,
@@ -811,7 +1164,12 @@ _TRAY = {
     "click_action": None,
     "titlebar_dark": None,
     "titlebar_sig": None,
+    "pending": 0,
+    "hotkey_registered": False,
+    "hotkey_error": None,
+    "hidden_to_tray": False,
 }
+_QUITTING = False
 _TRAY_STOP = threading.Event()
 _TRAY_STARTED = False
 
@@ -855,6 +1213,12 @@ def _win32_api():
     user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.IsWindowVisible.restype = ctypes.c_int
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.RegisterHotKey.restype = ctypes.c_int
+    user32.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+    user32.UnregisterHotKey.restype = ctypes.c_int
+    user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
     kernel32.GetModuleHandleW.restype = ctypes.c_void_p
     kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
@@ -926,12 +1290,21 @@ def _action_to_js(action):
         return "window.__focusError && window.__focusError(%s)" % json.dumps(payload or "")
     if kind == "workbench":
         return "window.__focusWorkbench && window.__focusWorkbench()"
+    if kind == "newchat":
+        return "window.__newChat && window.__newChat()"
     return ""
 
 
 def _focus_main(action=None, run_js: bool = True) -> None:
-    """把主窗口拉到前台；需要时异步回调前端 JS。"""
+    """把主窗口拉到前台（最小化托盘/隐藏时一并唤回）；需要时异步回调前端 JS。"""
+    win = _TRAY.get("win")
     hwnd = _TRAY.get("main_hwnd")
+    if win is not None and hasattr(win, "show"):
+        try:
+            if _TRAY.get("hidden_to_tray"):
+                win.show()
+        except Exception:
+            pass
     if hwnd:
         try:
             user32, _s, _k = _win32_api()
@@ -939,7 +1312,7 @@ def _focus_main(action=None, run_js: bool = True) -> None:
             user32.SetForegroundWindow(hwnd)
         except Exception as e:
             log("托盘唤醒窗口失败:", e)
-    win = _TRAY.get("win")
+    _TRAY["hidden_to_tray"] = False
     if win and action and run_js:
         try:
             js = _action_to_js(action)
@@ -949,6 +1322,65 @@ def _focus_main(action=None, run_js: bool = True) -> None:
             log("托盘点击回调前端失败:", e)
 
 
+def _hide_main_window() -> None:
+    win = _TRAY.get("win")
+    hwnd = _TRAY.get("main_hwnd")
+    try:
+        if win is not None and hasattr(win, "hide"):
+            win.hide()
+    except Exception:
+        pass
+    if hwnd:
+        try:
+            user32, _s, _k = _win32_api()
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+        except Exception as e:
+            log("隐藏主窗口失败:", e)
+    _TRAY["hidden_to_tray"] = True
+    log("窗口已最小化到托盘（后端与桌宠保持运行）")
+
+
+def _toggle_main_window() -> None:
+    hwnd = _TRAY.get("main_hwnd")
+    if not hwnd:
+        return
+    try:
+        user32, _s, _k = _win32_api()
+        if _TRAY.get("hidden_to_tray") or not user32.IsWindowVisible(hwnd):
+            _focus_main(None)
+        else:
+            _hide_main_window()
+    except Exception as e:
+        log("全局快捷键切换窗口失败:", e)
+
+
+def _apply_hotkey(hwnd) -> bool:
+    """按设置注册/注销全局快捷键 Ctrl+Alt+P；冲突时降级并记录。"""
+    try:
+        user32, _s, _k = _win32_api()
+        if _TRAY.get("hotkey_registered"):
+            try: user32.UnregisterHotKey(hwnd, HOTKEY_ID)
+            except Exception: pass
+            _TRAY["hotkey_registered"] = False
+        if SHELL_SETTINGS.get("hotkey"):
+            MOD_ALT, MOD_CONTROL = 0x0001, 0x0002
+            if user32.RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, 0x50):
+                _TRAY["hotkey_registered"] = True
+                _TRAY["hotkey_error"] = None
+                log("全局快捷键 Ctrl+Alt+P 已注册")
+            else:
+                _TRAY["hotkey_registered"] = False
+                _TRAY["hotkey_error"] = "conflict"
+                log("全局快捷键 Ctrl+Alt+P 注册失败（可能被其他程序占用），已降级")
+        else:
+            _TRAY["hotkey_error"] = None
+        return bool(_TRAY.get("hotkey_registered"))
+    except Exception as e:
+        _TRAY["hotkey_error"] = str(e)
+        log("全局快捷键处理失败:", e)
+        return False
+
+
 def _show_tray_menu(hwnd) -> None:
     try:
         user32, _s, _k = _win32_api()
@@ -956,6 +1388,10 @@ def _show_tray_menu(hwnd) -> None:
         if not menu:
             return
         user32.AppendMenuW(menu, 0, MENU_SHOW, "显示主窗口")
+        user32.AppendMenuW(menu, 0, MENU_NEW, "新对话")
+        pending = int(_TRAY.get("pending") or 0)
+        user32.AppendMenuW(menu, 0 if pending > 0 else 0x0001, MENU_APPROVAL, f"待确认 ({pending})")
+        user32.AppendMenuW(menu, 0x00000800, 0, None)  # MF_SEPARATOR
         user32.AppendMenuW(menu, 0, MENU_EXIT, "退出")
         pt = POINT()
         user32.GetCursorPos(ctypes.byref(pt))
@@ -965,12 +1401,28 @@ def _show_tray_menu(hwnd) -> None:
         user32.DestroyMenu(menu)
         if cmd == MENU_SHOW:
             _focus_main(None)
+        elif cmd == MENU_NEW:
+            _focus_main(("newchat", None))
+        elif cmd == MENU_APPROVAL:
+            _focus_main(("approval", None))
         elif cmd == MENU_EXIT:
-            main_hwnd = _TRAY.get("main_hwnd")
-            if main_hwnd:
-                user32.PostMessageW(main_hwnd, WM_CLOSE, 0, 0)
+            _request_quit(user32)
     except Exception as e:
         log("托盘菜单失败:", e)
+
+
+def _request_quit(user32=None) -> None:
+    """托盘/快捷方式退出：绕过「最小化到托盘」，真正关闭窗口。"""
+    global _QUITTING
+    _QUITTING = True
+    main_hwnd = _TRAY.get("main_hwnd")
+    if main_hwnd:
+        try:
+            if user32 is None:
+                user32, _s, _k = _win32_api()
+            user32.PostMessageW(main_hwnd, WM_CLOSE, 0, 0)
+        except Exception as e:
+            log("请求退出失败:", e)
 
 
 def _tray_wndproc(hwnd, msg, wparam, lparam):
@@ -991,10 +1443,19 @@ def _tray_wndproc(hwnd, msg, wparam, lparam):
             cmd = int(wparam) & 0xFFFF
             if cmd == MENU_SHOW:
                 _focus_main(None)
+            elif cmd == MENU_NEW:
+                _focus_main(("newchat", None))
+            elif cmd == MENU_APPROVAL:
+                _focus_main(("approval", None))
             elif cmd == MENU_EXIT:
-                main_hwnd = _TRAY.get("main_hwnd")
-                if main_hwnd:
-                    user32.PostMessageW(main_hwnd, WM_CLOSE, 0, 0)
+                _request_quit(user32)
+            return 0
+        if msg == WM_HOTKEY:
+            if int(wparam) == HOTKEY_ID:
+                _toggle_main_window()
+            return 0
+        if msg == WM_TRAY_REAPPLY_HOTKEY:
+            _apply_hotkey(hwnd)
             return 0
         if msg == WM_CLOSE:
             user32.DestroyWindow(hwnd)
@@ -1018,10 +1479,25 @@ def _tray_wndproc(hwnd, msg, wparam, lparam):
 
 def _fetch_brief(timeout=1.2):
     try:
-        with urllib.request.urlopen(f"{URL}/api/workbench/brief", timeout=timeout) as r:
-            if r.status != 200:
-                return None
-            return json.loads(r.read().decode("utf-8"))
+        status, data = urlopen_json("/api/workbench/brief", timeout=timeout)
+        if status != 200:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _fetch_health_detail(timeout=1.4):
+    try:
+        status, data = urlopen_json("/api/health/detail", timeout=timeout)
+        if status == 200 and isinstance(data, dict):
+            BACKEND_DIAG["oldBackend"] = False
+            return data
+        return None
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 404):
+            BACKEND_DIAG["oldBackend"] = True
+        return None
     except Exception:
         return None
 
@@ -1086,6 +1562,7 @@ def _tray_poll_loop() -> None:
 
             dnd = bool(brief.get("dnd"))
             pending = int(brief.get("pendingApprovals") or 0)
+            _TRAY["pending"] = pending
             titles = brief.get("approvalTitles") or []
             run = brief.get("run") or None
             session = (brief.get("session") or {}).get("file") or None
@@ -1185,6 +1662,7 @@ def _tray_thread_main() -> None:
         nid = _tray_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
             log("托盘图标添加失败")
+        _apply_hotkey(hwnd)
         threading.Thread(target=_tray_poll_loop, name="tray-poll", daemon=True).start()
 
         msg = MSG()
@@ -1221,7 +1699,384 @@ def stop_tray() -> None:
             pass
 
 
+# ================= 桌面独占能力：原生对话框 / 开机自启 / 壳桥接 =================
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "PiDesktop"
+
+
+def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    exe = sys.executable
+    try:
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(cand):
+            exe = cand
+    except Exception:
+        pass
+    return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+
+def get_autostart() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as k:
+            val, _t = winreg.QueryValueEx(k, RUN_NAME)
+            return bool(val)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return bool(SHELL_SETTINGS.get("autostart"))
+
+
+def set_autostart(enabled: bool) -> bool:
+    try:
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+    except Exception as e:
+        log("写入开机自启注册表失败:", e)
+    SHELL_SETTINGS["autostart"] = bool(enabled)
+    save_shell_settings()
+    return get_autostart()
+
+
+def _pick_files_dialog(multiple=False, title="选择文件", start_dir=None):
+    if sys.platform != "win32":
+        return []
+    try:
+        class OPENFILENAMEW(ctypes.Structure):
+            _fields_ = [
+                ("lStructSize", ctypes.c_uint32),
+                ("hwndOwner", ctypes.c_void_p),
+                ("hInstance", ctypes.c_void_p),
+                ("lpstrFilter", ctypes.c_void_p),
+                ("lpstrCustomFilter", ctypes.c_void_p),
+                ("nMaxCustFilter", ctypes.c_uint32),
+                ("nFilterIndex", ctypes.c_uint32),
+                ("lpstrFile", ctypes.c_void_p),
+                ("nMaxFile", ctypes.c_uint32),
+                ("lpstrFileTitle", ctypes.c_void_p),
+                ("nMaxFileTitle", ctypes.c_uint32),
+                ("lpstrInitialDir", ctypes.c_wchar_p),
+                ("lpstrTitle", ctypes.c_wchar_p),
+                ("Flags", ctypes.c_uint32),
+                ("nFileOffset", ctypes.c_uint16),
+                ("nFileExtension", ctypes.c_uint16),
+                ("lpstrDefExt", ctypes.c_wchar_p),
+                ("lCustData", ctypes.c_ssize_t),
+                ("lpfnHook", ctypes.c_void_p),
+                ("lpTemplateName", ctypes.c_wchar_p),
+                ("pvReserved", ctypes.c_void_p),
+                ("dwReserved", ctypes.c_uint32),
+                ("FlagsEx", ctypes.c_uint32),
+            ]
+        size = 65536 if multiple else 4096
+        buf = ctypes.create_unicode_buffer(size)
+        filt = ctypes.create_unicode_buffer("所有文件\0*.*\0\0")
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.hwndOwner = int(_TRAY.get("main_hwnd") or 0)
+        ofn.lpstrFilter = ctypes.cast(filt, ctypes.c_void_p)
+        ofn.lpstrFile = ctypes.cast(buf, ctypes.c_void_p)
+        ofn.nMaxFile = size
+        ofn.lpstrTitle = title
+        if start_dir:
+            ofn.lpstrInitialDir = start_dir
+        OFN_EXPLORER = 0x00080000
+        OFN_FILEMUSTEXIST = 0x00001000
+        OFN_PATHMUSTEXIST = 0x00000800
+        OFN_NOCHANGEDIR = 0x00000008
+        OFN_ALLOWMULTISELECT = 0x00000200
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        if multiple:
+            ofn.Flags |= OFN_ALLOWMULTISELECT
+        comdlg = ctypes.windll.comdlg32
+        comdlg.GetOpenFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+        comdlg.GetOpenFileNameW.restype = ctypes.c_int
+        if not comdlg.GetOpenFileNameW(ctypes.byref(ofn)):
+            return []
+        parts = []
+        i = 0
+        n = len(buf)
+        while i < n:
+            j = i
+            while j < n and buf[j] != "\x00":
+                j += 1
+            seg = "".join(buf[i:j])
+            if not seg:
+                break
+            parts.append(seg)
+            i = j + 1
+        if not parts:
+            return []
+        if len(parts) == 1:
+            return [parts[0]]
+        base = parts[0]
+        if multiple:
+            return [os.path.join(base, p) if not os.path.isabs(p) else p for p in parts[1:]]
+        return [parts[0]]
+    except Exception as e:
+        log("pick_files 失败:", e)
+        return []
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _make_guid(text: str):
+    import uuid
+    return _GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+def _pick_folder_dialog(start_dir=None):
+    """Win32 原生文件夹选择器（IFileOpenDialog + FOS_PICKFOLDERS），不依赖 tkinter。"""
+    if sys.platform != "win32":
+        return None
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    inited = False
+    try:
+        hr_init = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        inited = hr_init in (0, 1)
+        clsid = _make_guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")
+        iid = _make_guid("D57C7288-D4AD-4768-BE02-9D969532D960")
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+        dlg = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(dlg))
+        if hr != 0 or not dlg.value:
+            log(f"IFileOpenDialog 创建失败 hr=0x{hr & 0xffffffff:08x}")
+            return None
+
+        def vtable_call(ptr, index, restype, argtypes, *args):
+            vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vt[index])
+            return fn(ptr, *args)
+
+        def release(ptr):
+            try:
+                vtable_call(ptr, 2, ctypes.c_ulong, [])
+            except Exception:
+                pass
+
+        try:
+            opts = ctypes.c_uint32(0)
+            vtable_call(dlg, 10, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(opts))
+            FOS_PICKFOLDERS = 0x20
+            FOS_FORCEFILESYSTEM = 0x40
+            FOS_PATHMUSTEXIST = 0x800
+            FOS_NOCHANGEDIR = 0x8
+            vtable_call(dlg, 9, ctypes.c_long, [ctypes.c_uint32], opts.value | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+            try:
+                vtable_call(dlg, 17, ctypes.c_long, [ctypes.c_wchar_p], "选择文件夹")
+            except Exception:
+                pass
+            if start_dir:
+                try:
+                    shell32 = ctypes.windll.shell32
+                    shell32.SHCreateItemFromParsingName.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+                    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+                    iid_item = _make_guid("43826D1E-E718-42EE-BC55-A1E261C37BFE")
+                    item0 = ctypes.c_void_p()
+                    if shell32.SHCreateItemFromParsingName(str(start_dir), None, ctypes.byref(iid_item), ctypes.byref(item0)) == 0 and item0.value:
+                        vtable_call(dlg, 12, ctypes.c_long, [ctypes.c_void_p], item0)
+                        release(item0)
+                except Exception:
+                    pass
+            owner = int(_TRAY.get("main_hwnd") or 0)
+            hr_show = vtable_call(dlg, 3, ctypes.c_long, [ctypes.c_void_p], owner or None)
+            if hr_show != 0:
+                return None
+            item = ctypes.c_void_p()
+            if vtable_call(dlg, 20, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(item)) != 0 or not item.value:
+                return None
+            try:
+                pw = ctypes.c_wchar_p()
+                hr_name = vtable_call(item, 5, ctypes.c_long, [ctypes.c_uint32, ctypes.POINTER(ctypes.c_wchar_p)], 0x80058000, ctypes.byref(pw))
+                if hr_name != 0 or not pw.value:
+                    return None
+                result = pw.value
+                try:
+                    ole32.CoTaskMemFree(pw)
+                except Exception:
+                    pass
+                return result
+            finally:
+                release(item)
+        finally:
+            release(dlg)
+    except Exception as e:
+        log("pick_folder 失败:", e)
+        return None
+    finally:
+        if inited:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _open_logs_dir():
+    try:
+        distro = os.environ.get("WSL_DISTRO_NAME") or DISTRO
+        wsl_user = WSL_USER
+        inner = f"mkdir -p ~/.config/pi-desktop/logs && wslpath -w ~/.config/pi-desktop/logs"
+        rc, out, _err = _run_wsl_bash(inner, timeout=3.0)
+        target = out.strip().splitlines()[-1] if rc == 0 and out.strip() else "~/.config/pi-desktop/logs"
+        subprocess.Popen(["explorer.exe", target], creationflags=CREATE_NO_WINDOW)
+        return target
+    except Exception as e:
+        log("打开日志目录失败:", e)
+        return ""
+
+
+class ShellApi:
+    """pywebview js_api：前端通过 window.pywebview.api 调用的薄封装。"""
+
+    def shell_info(self):
+        return {
+            "desktop": True,
+            "version": APP_VERSION,
+            "port": PORT,
+            "origin": URL,
+            "capabilities": ["pick_folder", "pick_files", "notify", "close_to_tray", "autostart", "hotkey"],
+            "settings": self.get_shell_settings(),
+            "probes": recent_probes(),
+            "authRequired": PORT == 8900,
+        }
+
+    def shell_diagnostics(self):
+        detail = _fetch_health_detail()
+        return {
+            "desktop": True,
+            "version": APP_VERSION,
+            "port": PORT,
+            "origin": URL,
+            "settings": self.get_shell_settings(),
+            "probes": recent_probes(),
+            "backendDiag": dict(BACKEND_DIAG),
+            "wsl": classify_wsl(),
+            "oldBackend": bool(BACKEND_DIAG.get("oldBackend")),
+            "healthDetail": detail,
+            "hotkeyRegistered": bool(_TRAY.get("hotkey_registered")),
+            "hotkeyError": _TRAY.get("hotkey_error"),
+            "pendingApprovals": int(_TRAY.get("pending") or 0),
+            "autostartCommand": _autostart_command() if sys.platform == "win32" else "",
+        }
+
+    def pick_folder(self, startPath=None):
+        return _pick_folder_dialog(str(startPath) if startPath else None)
+
+    def pick_files(self, multiple=False):
+        return _pick_files_dialog(bool(multiple))
+
+    def notify(self, title="pi desktop", body="", action=None):
+        act = None
+        if action == "newchat":
+            act = ("newchat", None)
+        elif action == "approval":
+            act = ("approval", None)
+        elif action == "settings":
+            act = ("settings", None)
+        elif action == "workbench":
+            act = ("workbench", None)
+        _tray_balloon(str(title or "pi desktop"), str(body or ""), "info", act)
+        return {"ok": True}
+
+    def open_logs(self):
+        target = _open_logs_dir()
+        return {"ok": bool(target), "path": target}
+
+    def restart_backend(self):
+        """重启壳拉起的后端：按 pid 文件校验 cmdline 后清理旧进程并重新拉起。"""
+        global BACKEND_ERROR, BACKEND_STAGE
+        pid = _read_backend_pid()
+        stopped = False
+        if pid:
+            cmd = _backend_cmdline(pid)
+            if "server/index.js" in cmd and f"--port {PORT}" in cmd:
+                _run_wsl_bash(f"kill -TERM {pid} 2>/dev/null", timeout=2.0)
+                time.sleep(1.5)
+                _run_wsl_bash(f"kill -KILL {pid} 2>/dev/null", timeout=2.0)
+                stopped = True
+            else:
+                log(f"拒绝清理 cmdline 不匹配的 pid={pid}: {cmd[:100]}")
+        try:
+            if _server_proc is not None and _server_proc.poll() is None:
+                _server_proc.terminate()
+        except Exception:
+            pass
+        time.sleep(0.5)
+        BACKEND_ERROR = None
+        BACKEND_STAGE = "正在重启后端"
+        started = start_server()
+        ok = False
+        deadline = time.time() + 12
+        while started and time.time() < deadline:
+            ok2, _r, _d, lat = probe_health_once(timeout=1.0)
+            if ok2:
+                record_probe(True, lat, "online", "")
+                BACKEND_DIAG.update({"state": "online", "reason": None})
+                ok = True
+                break
+            time.sleep(0.5)
+        return {"ok": ok, "stopped": stopped, "started": started}
+
+    def get_shell_settings(self):
+        return {
+            "closeBehavior": SHELL_SETTINGS.get("closeBehavior") or "exit",
+            "autostart": get_autostart() if sys.platform == "win32" else bool(SHELL_SETTINGS.get("autostart")),
+            "hotkey": bool(SHELL_SETTINGS.get("hotkey")),
+            "hotkeyRegistered": bool(_TRAY.get("hotkey_registered")),
+            "hotkeyError": _TRAY.get("hotkey_error"),
+        }
+
+    def set_shell_settings(self, patch=None, **kwargs):
+        data = {}
+        if isinstance(patch, dict):
+            data.update(patch)
+        data.update(kwargs)
+        if "closeBehavior" in data:
+            v = str(data.get("closeBehavior") or "exit")
+            SHELL_SETTINGS["closeBehavior"] = v if v in ("exit", "tray") else "exit"
+        if "autostart" in data:
+            set_autostart(bool(data.get("autostart")))
+        if "hotkey" in data:
+            SHELL_SETTINGS["hotkey"] = bool(data.get("hotkey"))
+            hwnd = _TRAY.get("hwnd")
+            if hwnd:
+                try:
+                    user32, _s, _k = _win32_api()
+                    user32.PostMessageW(hwnd, WM_TRAY_REAPPLY_HOTKEY, 0, 0)
+                except Exception:
+                    pass
+        save_shell_settings()
+        return self.get_shell_settings()
+
+
+_SHELL_API = None
+
+
 def main():
+    global _SHELL_API
     if not single_instance():
         log("已经有一个实例在跑，退出")
         return
@@ -1244,6 +2099,7 @@ def main():
 
     import webview  # 延迟 import：让上面的 wsl.exe 先跑起来
 
+    _SHELL_API = ShellApi()
     win = webview.create_window(
         os.environ.get("PI_DESK_TITLE", "pi desktop"),
         html=SPLASH_HTML,
@@ -1253,6 +2109,7 @@ def main():
         y=y,
         min_size=(960, 620),
         background_color="#0E0E10",
+        js_api=_SHELL_API,
     )
 
     def late_icon():
@@ -1270,6 +2127,13 @@ def main():
     win.events.shown += on_shown
 
     def on_closing():
+        # 关闭到托盘：隐藏窗口，后端与桌宠保持运行；托盘「退出」或设置=exit 时真正退出
+        global _QUITTING
+        if SHELL_SETTINGS.get("closeBehavior") == "tray" and not _QUITTING:
+            save_geom(win)
+            _hide_main_window()
+            return False
+        _QUITTING = True
         # 桌宠是后端 detached 拉起的，不会随窗口消失 —— 这里一起收掉。
         # 只写标记文件（毫秒级），不在这里等它真正退出，窗口该关就关。
         stop_tray()

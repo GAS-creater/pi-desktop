@@ -14,11 +14,15 @@
 import { EventEmitter } from "node:events";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -45,6 +49,9 @@ const MAX_PREVIEW = 600;
 const MAX_EVENTS_MEM = 500;
 const MAX_UI_HISTORY = 50;
 const MAX_RECENT_CHANGES = 200;
+const MAX_EVENT_LOG_BYTES = 8 * 1024 * 1024;
+const KEEP_EVENT_LOG_BYTES = 4 * 1024 * 1024;
+const PI_STR_MAX = MAX_TEXT + 200;
 
 const truncate = (s, n = MAX_PREVIEW) => {
   const str = typeof s === "string" ? s : String(s ?? "");
@@ -125,6 +132,111 @@ const queuePreview = (items) => {
   });
 };
 
+/** 写进事件日志的 pi 事件裁剪：状态机只用到少量字段，agent_end.messages / 图片 base64 / 工具大输出会把日志撑到上百 MB */
+function compactPiEvent(rec) {
+  if (!rec || typeof rec !== "object") return rec;
+  const trunc = (s, n = PI_STR_MAX) => (typeof s === "string" && s.length > n ? s.slice(0, n) + "…" : s);
+  const compactArgs = (args) => {
+    if (args == null || typeof args !== "object") return trunc(args, 600);
+    const out = {};
+    for (const [k, v] of Object.entries(args)) {
+      if (typeof v === "string") out[k] = trunc(v, 600);
+      else if (v == null || typeof v === "number" || typeof v === "boolean") out[k] = v;
+      else { try { out[k] = trunc(JSON.stringify(v), 600); } catch { out[k] = ""; } }
+    }
+    return out;
+  };
+  const compactContent = (content, textMax) => {
+    if (typeof content === "string") return trunc(content, textMax);
+    if (!Array.isArray(content)) return content;
+    return content.slice(0, 40).map((b) => {
+      if (typeof b === "string") return trunc(b, textMax);
+      if (!b || typeof b !== "object") return b;
+      if (b.type === "image") return { type: "image" };
+      if (b.type === "text") return { type: "text", text: trunc(b.text || "", textMax) };
+      if (b.type === "thinking") return { type: "thinking", thinking: trunc(b.thinking || "", textMax) };
+      if (b.type === "toolCall") return { type: "toolCall", id: b.id, name: b.name, arguments: compactArgs(b.arguments) };
+      const out = { type: b.type };
+      if (typeof b.text === "string") out.text = trunc(b.text, textMax);
+      return out;
+    });
+  };
+  const compactMessage = (m) => {
+    if (!m || typeof m !== "object") return m;
+    const out = { role: m.role };
+    for (const k of ["timestamp", "model", "provider", "stopReason", "errorMessage", "toolCallId", "toolName", "isError", "usage"]) {
+      if (m[k] !== undefined) out[k] = m[k];
+    }
+    out.content = compactContent(m.content, m.role === "toolResult" ? MAX_PREVIEW + 200 : PI_STR_MAX);
+    return out;
+  };
+  const type = rec.type;
+  if (type === "message_update") {
+    const a = rec.assistantMessageEvent || {};
+    return { type, assistantMessageEvent: { type: a.type, delta: trunc(a.delta, 2000), content: trunc(a.content, 2000) }, usage: rec.usage };
+  }
+  if (type === "tool_execution_update") {
+    return { type, toolCallId: rec.toolCallId, toolName: rec.toolName, partialResult: { content: compactContent(rec.partialResult?.content, MAX_PREVIEW + 200) } };
+  }
+  if (type === "message_start" || type === "message_end") return { type, message: compactMessage(rec.message) };
+  if (type === "tool_execution_start") return { type, toolCallId: rec.toolCallId, toolName: rec.toolName, args: compactArgs(rec.args) };
+  if (type === "tool_execution_end") {
+    return {
+      type, toolCallId: rec.toolCallId, toolName: rec.toolName, isError: !!rec.isError, durationMs: rec.durationMs,
+      args: compactArgs(rec.args), result: { content: compactContent(rec.result?.content, MAX_PREVIEW + 200) },
+    };
+  }
+  if (type === "agent_end") return { type, willRetry: !!rec.willRetry };
+  if (type === "agent_settled") return { type, aborted: !!rec.aborted };
+  if (type === "agent_start" || type === "turn_start" || type === "turn_end") return { type };
+  if (type === "queue_update") return { type, steering: queuePreview(rec.steering), followUp: queuePreview(rec.followUp) };
+  if (type === "session_info_changed") return { type, name: rec.name ?? null };
+  if (type === "thinking_level_changed") return { type, level: rec.level ?? null };
+  if (type === "compaction_start") return { type, reason: rec.reason || null };
+  if (type === "compaction_end") {
+    const res = rec.result || null;
+    return {
+      type, aborted: !!rec.aborted, errorMessage: rec.errorMessage || null,
+      result: res ? { tokensBefore: res.tokensBefore ?? null, estimatedTokensAfter: res.estimatedTokensAfter ?? null } : null,
+    };
+  }
+  if (["auto_retry_start", "auto_retry_end", "summarization_retry_scheduled", "summarization_retry_finished"].includes(type)) {
+    const out = { type };
+    for (const k of ["attempt", "maxAttempts", "delayMs", "errorMessage", "success", "finalError"]) {
+      if (rec[k] !== undefined) out[k] = typeof rec[k] === "string" ? trunc(rec[k], 400) : rec[k];
+    }
+    return out;
+  }
+  if (type === "extension_error") {
+    return { type, error: trunc(String(rec.error || ""), 400), extensionPath: rec.extensionPath || null, event: rec.event || null };
+  }
+  // 未知事件：只保留浅层基础字段，重型数组直接折叠
+  const out = { type };
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === "type" || k === "messages" || k === "toolResults" || k === "partialResult") continue;
+    if (typeof v === "string") out[k] = trunc(v, 1000);
+    else if (v == null || typeof v === "number" || typeof v === "boolean") out[k] = v;
+    else if (Array.isArray(v)) out[k] = v.length > 20 ? { count: v.length } : v.map((x) => (typeof x === "string" ? trunc(x, 500) : (x && typeof x === "object" ? { type: x.type } : x)));
+  }
+  return out;
+}
+
+/** 只读文件尾部（按行对齐），用于事件日志裁剪 / 回放 */
+function readTailText(file, keepBytes) {
+  const size = statSync(file).size;
+  const start = Math.max(0, size - keepBytes);
+  const len = size - start;
+  const buf = Buffer.alloc(len);
+  const fd = openSync(file, "r");
+  try { readSync(fd, buf, 0, len, start); } finally { closeSync(fd); }
+  let text = buf.toString("utf8");
+  if (start > 0) {
+    const nl = text.indexOf("\n");
+    text = nl >= 0 ? text.slice(nl + 1) : "";
+  }
+  return text;
+}
+
 const summarizeControlPayload = (payload) => {
   if (!payload || typeof payload !== "object") return {};
   const out = {};
@@ -199,6 +311,7 @@ export class WorkbenchState extends EventEmitter {
     this.state = initialState();
     this.backupsDir = join(this.dir, "backups");
     this.events = []; // 最近 500 条归一化事件（含 transient，仅供实时调试）
+    this._logBytes = 0;
     this._saveTimer = null;
     this._changeTimer = null;
     this._diffTimers = new Map();
@@ -212,7 +325,21 @@ export class WorkbenchState extends EventEmitter {
     let loaded = false;
     if (existsSync(this.eventsFile)) {
       try {
-        const lines = readFileSync(this.eventsFile, "utf8").split("\n");
+        let text;
+        const size = statSync(this.eventsFile).size;
+        if (size > MAX_EVENT_LOG_BYTES) {
+          // 日志超限：只回放尾部，并立即裁掉旧内容（避免 100MB+ 日志拖慢启动、占用磁盘）
+          text = readTailText(this.eventsFile, KEEP_EVENT_LOG_BYTES);
+          try {
+            const tmp = `${this.eventsFile}.tmp`;
+            writeFileSync(tmp, text, "utf8");
+            renameSync(tmp, this.eventsFile);
+          } catch {}
+        } else {
+          text = readFileSync(this.eventsFile, "utf8");
+        }
+        this._logBytes = Buffer.byteLength(text, "utf8");
+        const lines = text.split("\n");
         for (const line of lines) {
           if (!line.trim()) continue;
           let ev;
@@ -238,10 +365,23 @@ export class WorkbenchState extends EventEmitter {
   _append(ev) {
     try {
       mkdirSync(this.dir, { recursive: true });
-      appendFileSync(this.eventsFile, JSON.stringify(ev) + "\n", "utf8");
+      const line = JSON.stringify(ev) + "\n";
+      appendFileSync(this.eventsFile, line, "utf8");
+      this._logBytes = (this._logBytes || 0) + Buffer.byteLength(line, "utf8");
+      if (this._logBytes > MAX_EVENT_LOG_BYTES) this._trimEventLog();
     } catch (e) {
       this.state.lastError = { message: `写事件日志失败: ${e.message}`, at: Date.now() };
     }
+  }
+
+  _trimEventLog() {
+    try {
+      const text = readTailText(this.eventsFile, KEEP_EVENT_LOG_BYTES);
+      const tmp = `${this.eventsFile}.tmp`;
+      writeFileSync(tmp, text, "utf8");
+      renameSync(tmp, this.eventsFile);
+      this._logBytes = Buffer.byteLength(text, "utf8");
+    } catch {}
   }
 
   _scheduleSave() {
@@ -315,6 +455,32 @@ export class WorkbenchState extends EventEmitter {
     this._record("process", { event: "exit", code, signal });
   }
 
+  /** 卡死重载 / 主动中止：把进行中的 run 标记 interrupted 并过期待审批 */
+  markInterrupted(message = "运行中断", { status = "interrupted", reason = "" } = {}) {
+    const ts = Date.now();
+    const active = this._activeRun() || this._currentRun();
+    let changed = false;
+    if (active && ACTIVE_RUN_STATUSES.has(active.status)) {
+      active.status = status === "aborted" ? "aborted" : "interrupted";
+      active.endedAt = ts;
+      active.error = status === "aborted" ? null : (message || "运行中断");
+      changed = true;
+    }
+    this._expireApprovals("expired");
+    this.state.session.isStreaming = false;
+    this.state.session.isCompacting = false;
+    if (changed || reason) {
+      this._record("control", {
+        command: reason || "mark_interrupted",
+        payload: { reason: message || "" },
+        ok: true,
+        error: null,
+        note: message || null,
+      });
+    }
+    return { changed, runId: active?.id || null };
+  }
+
   syncSession(state) {
     if (!state || typeof state !== "object") return;
     this._record("session", {
@@ -384,8 +550,9 @@ export class WorkbenchState extends EventEmitter {
   handlePiEvent(rec) {
     if (!rec || typeof rec !== "object") return;
     const transient = rec.type === "message_update" || rec.type === "tool_execution_update";
-    if (transient) this._recordTransient("pi", rec);
-    else this._record("pi", rec);
+    const compact = compactPiEvent(rec);
+    if (transient) this._recordTransient("pi", compact);
+    else this._record("pi", compact);
     if (!transient) this._afterLivePiEvent(rec);
   }
 
