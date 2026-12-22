@@ -44,6 +44,13 @@ const AUTH_TOKEN = readInjectedToken();
 function authHeaders(extra = {}) {
   return AUTH_TOKEN ? { "X-Pi-Desk-Token": AUTH_TOKEN, ...extra } : { ...extra };
 }
+/** <img src> / CSS url() 不会带自定义请求头，受 token 保护的同源 /api 资源统一补 ?token= */
+function assetUrl(url) {
+  const s = String(url || "");
+  if (!AUTH_TOKEN || !s.startsWith("/api/")) return s;
+  if (/[?&]token=/.test(s)) return s;
+  return s + (s.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(AUTH_TOKEN);
+}
 function lsGet(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
@@ -155,6 +162,11 @@ const S = {
   fpScroll: {},
   modalReturnFocus: null,
   runTimer: 0,
+  msgScroll: new Map(),
+  refreshState: null,
+  attentionTitle: "",
+  find: { open: false, query: "", hits: [], idx: -1 },
+  imageViewer: null,
 
   // ---- v1.3：双端连接状态 / 诊断 / 侧栏组织 / 桌面桥接 ----
   gateShown: false,
@@ -178,7 +190,7 @@ const S = {
   groupLimits: new Map(),
   drillDownGroups: new Set(),
   scrollActiveOnRender: false,
-  shell: { desktop: false, caps: [], info: null, api: null },
+  shell: { desktop: false, caps: [], info: null, api: null, dropReady: false },
   stallReloading: false,
   continuingTask: false,
 };
@@ -264,9 +276,261 @@ function refreshBusyUi() {
 const normPath = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
 
 function copyText(text, okMsg = "已复制") {
-  writeClipboardText(String(text ?? ""))
-    .then(() => toast(okMsg))
-    .catch(() => toast("复制失败", true));
+  return writeClipboardText(String(text ?? ""))
+    .then(() => { toast(okMsg); return true; })
+    .catch(() => { toast("复制失败", true); return false; });
+}
+
+// ---------------- v1.4 应用内确认 / 提示弹窗 ----------------
+let appDialogResolve = null;
+function closeAppDialog(result) {
+  const ov = $("appDialogOverlay");
+  if (!ov) return;
+  if (!ov.hidden) closeModalFocus(ov);
+  const r = appDialogResolve;
+  appDialogResolve = null;
+  if (r) r(!!result);
+}
+function appConfirm({
+  title = "请确认",
+  message = "",
+  detail = "",
+  path = "",
+  confirmText = "确定",
+  cancelText = "取消",
+  danger = false,
+} = {}) {
+  return new Promise((resolve) => {
+    if (appDialogResolve) { const prev = appDialogResolve; appDialogResolve = null; prev(false); }
+    appDialogResolve = resolve;
+    $("appDialogTitle").textContent = title;
+    $("appDialogMsg").textContent = message || "";
+    const d = $("appDialogDetail");
+    if (detail) { d.textContent = detail; d.hidden = false; } else { d.textContent = ""; d.hidden = true; }
+    const pth = $("appDialogPath");
+    if (path) { pth.textContent = path; pth.hidden = false; } else { pth.textContent = ""; pth.hidden = true; }
+    const ok = $("appDialogOk");
+    ok.textContent = confirmText;
+    ok.className = "btn" + (danger ? " danger" : "");
+    const cancel = $("appDialogCancel");
+    cancel.textContent = cancelText;
+    cancel.hidden = false;
+    $("appDialogClose").hidden = false;
+    openModalFocus($("appDialogOverlay"), danger ? cancel : ok);
+  });
+}
+function appAlert({ title = "提示", message = "", detail = "", path = "", confirmText = "知道了" } = {}) {
+  return new Promise((resolve) => {
+    if (appDialogResolve) { const prev = appDialogResolve; appDialogResolve = null; prev(false); }
+    appDialogResolve = resolve;
+    $("appDialogTitle").textContent = title;
+    $("appDialogMsg").textContent = message || "";
+    const d = $("appDialogDetail");
+    if (detail) { d.textContent = detail; d.hidden = false; } else { d.textContent = ""; d.hidden = true; }
+    const pth = $("appDialogPath");
+    if (path) { pth.textContent = path; pth.hidden = false; } else { pth.textContent = ""; pth.hidden = true; }
+    const ok = $("appDialogOk");
+    ok.textContent = confirmText;
+    ok.className = "btn";
+    const cancel = $("appDialogCancel");
+    cancel.hidden = true;
+    $("appDialogClose").hidden = true;
+    openModalFocus($("appDialogOverlay"), ok);
+  });
+}
+
+// ---------------- v1.4 原图查看器：大小随图片、样式随主题 ----------------
+function closeImageLightbox() {
+  const ov = $("imageViewerOverlay");
+  if (!ov || ov.hidden) return;
+  closeModalFocus(ov);
+  S.imageViewer = null;
+  const img = $("imageViewerImg");
+  if (img) { img.onload = null; img.onerror = null; img.removeAttribute("src"); }
+  const card = ov.querySelector(".image-viewer");
+  if (card) card.style.width = "";
+  const stage = $("imageViewerStage");
+  if (stage) { stage.style.width = ""; stage.style.height = ""; stage.scrollTop = 0; stage.scrollLeft = 0; }
+}
+function layoutImageLightbox(actual = false) {
+  const info = S.imageViewer;
+  const img = $("imageViewerImg");
+  const stage = $("imageViewerStage");
+  const card = $("imageViewerOverlay")?.querySelector(".image-viewer");
+  const ov = $("imageViewerOverlay");
+  if (!info || !img || !stage || !card || !ov || ov.hidden) return;
+  const nw = img.naturalWidth || info.naturalW || 0;
+  const nh = img.naturalHeight || info.naturalH || 0;
+  if (!nw || !nh) return;
+  info.naturalW = nw; info.naturalH = nh;
+  const maxW = Math.max(200, window.innerWidth - 40);
+  const maxH = Math.max(160, window.innerHeight - 40);
+  const maxStageW = Math.max(200, maxW);
+  const maxStageH = Math.max(140, window.innerHeight - 140);
+  let w = nw, h = nh;
+  if (!actual) {
+    const scale = Math.min(1, maxStageW / nw, maxStageH / nh);
+    w = Math.max(1, Math.round(nw * scale));
+    h = Math.max(1, Math.round(nh * scale));
+  }
+  const cardW = Math.min(maxW, Math.max(220, Math.min(w, maxStageW)));
+  card.style.width = cardW + "px";
+  stage.style.width = Math.min(w, maxStageW) + "px";
+  stage.style.height = Math.min(h, maxStageH) + "px";
+  img.style.width = w + "px";
+  img.style.height = h + "px";
+  img.classList.toggle("actual", !!actual);
+  info.actual = !!actual;
+  const btn = $("imageViewerActual");
+  if (btn) btn.textContent = actual ? "适应窗口" : "原尺寸";
+  const meta = $("imageViewerMeta");
+  if (meta) {
+    const parts = [`${nw}×${nh}`];
+    if (info.size) parts.push(fmtSize(info.size));
+    meta.textContent = parts.join(" · ");
+  }
+}
+function openImageLightbox({ src, name = "图片", path = "", size = 0 } = {}) {
+  if (!src) return;
+  const ov = $("imageViewerOverlay"), img = $("imageViewerImg");
+  if (!ov || !img) return;
+  S.imageViewer = { src, name, path, size, naturalW: 0, naturalH: 0, actual: false };
+  $("imageViewerTitle").textContent = name || "图片";
+  $("imageViewerMeta").textContent = size ? fmtSize(size) : "";
+  const exp = $("imageViewerExplorer"), opn = $("imageViewerOpen");
+  if (exp) exp.hidden = !path;
+  if (opn) opn.hidden = !path;
+  $("imageViewerActual").hidden = false;
+  img.style.width = ""; img.style.height = ""; img.classList.remove("actual");
+  const stage = $("imageViewerStage");
+  if (stage) { stage.style.width = ""; stage.style.height = ""; stage.scrollTop = 0; stage.scrollLeft = 0; }
+  const card = ov.querySelector(".image-viewer");
+  if (card) card.style.width = "";
+  img.alt = name || "图片";
+  img.title = "双击切换原尺寸 / 适应窗口";
+  const onReady = () => {
+    if (!S.imageViewer) return;
+    S.imageViewer.naturalW = img.naturalWidth || 0;
+    S.imageViewer.naturalH = img.naturalHeight || 0;
+    layoutImageLightbox(false);
+  };
+  img.onload = onReady;
+  img.onerror = () => {
+    const meta = $("imageViewerMeta");
+    if (meta) meta.textContent = "图片加载失败";
+  };
+  img.src = src;
+  if (img.complete && img.naturalWidth) onReady();
+  openModalFocus(ov, $("imageViewerClose"));
+}
+
+// ---------------- v1.4 刷新窗口：刷新前保存，刷新后恢复 ----------------
+const REFRESH_STATE_KEY = "pi.refresh.state";
+const MSG_SCROLL_KEY = "pi.msg.scroll";
+function loadMsgScroll() {
+  try {
+    const raw = lsGet(MSG_SCROLL_KEY, {});
+    if (raw && typeof raw === "object") for (const [k, v] of Object.entries(raw)) S.msgScroll.set(k, v);
+  } catch {}
+}
+function persistMsgScroll() {
+  try {
+    const obj = {};
+    let n = 0;
+    for (const [k, v] of S.msgScroll.entries()) {
+      if (n++ > 120) break;
+      obj[k] = v;
+    }
+    lsSet(MSG_SCROLL_KEY, obj);
+  } catch {}
+}
+function captureMsgScroll(path = S.activePath) {
+  const m = S.msgsEl;
+  if (!m) return;
+  const key = path || "__new__";
+  const nearBottom = m.scrollHeight - m.scrollTop - m.clientHeight < NEAR_BOTTOM;
+  const v = { top: nearBottom ? null : Math.round(m.scrollTop), atBottom: nearBottom, at: Date.now() };
+  S.msgScroll.delete(key);
+  S.msgScroll.set(key, v);
+  if (S.msgScroll.size > 120) {
+    const first = S.msgScroll.keys().next().value;
+    S.msgScroll.delete(first);
+  }
+  persistMsgScroll();
+}
+function restoreMsgScroll(path = S.activePath) {
+  const m = S.msgsEl;
+  if (!m) return;
+  const key = path || "__new__";
+  const rs = S.refreshState;
+  if (rs && rs.path === path && Date.now() - (rs.at || 0) < 5 * 60 * 1000) {
+    S.refreshState = null;
+    try { sessionStorage.removeItem(REFRESH_STATE_KEY); } catch {}
+    if (typeof rs.draft === "string" && $("input") && !$("input").value) {
+      $("input").value = rs.draft;
+      autoGrow(); updateSendBtn();
+    }
+    requestAnimationFrame(() => {
+      if (rs.atBottom || rs.top == null) m.scrollTop = m.scrollHeight;
+      else m.scrollTop = Math.min(rs.top, Math.max(0, m.scrollHeight - m.clientHeight));
+      updateToBottom();
+    });
+    return;
+  }
+  const saved = S.msgScroll.get(key);
+  if (saved && (saved.top != null || saved.atBottom)) {
+    requestAnimationFrame(() => {
+      if (saved.atBottom || saved.top == null) m.scrollTop = m.scrollHeight;
+      else m.scrollTop = Math.min(saved.top, Math.max(0, m.scrollHeight - m.clientHeight));
+      updateToBottom();
+    });
+    return;
+  }
+  scrollBottom(true);
+}
+function saveRefreshState() {
+  try {
+    const input = $("input");
+    const m = S.msgsEl;
+    const nearBottom = m ? (m.scrollHeight - m.scrollTop - m.clientHeight < NEAR_BOTTOM) : true;
+    const st = {
+      path: S.activePath || null,
+      top: nearBottom ? null : Math.round(m?.scrollTop || 0),
+      atBottom: nearBottom,
+      draft: input ? input.value : "",
+      at: Date.now(),
+    };
+    sessionStorage.setItem(REFRESH_STATE_KEY, JSON.stringify(st));
+    captureMsgScroll(S.activePath);
+  } catch {}
+}
+function loadRefreshState() {
+  try {
+    const raw = sessionStorage.getItem(REFRESH_STATE_KEY);
+    if (!raw) return;
+    const st = JSON.parse(raw);
+    if (st && typeof st === "object") S.refreshState = st;
+  } catch {}
+}
+function refreshWindow() {
+  saveRefreshState();
+  location.reload();
+}
+
+// ---------------- v1.4 窗口不在前台时的标题/任务栏提醒 ----------------
+function setAttentionTitle(prefix) {
+  const next = prefix || "";
+  if (S.attentionTitle === next) return;
+  S.attentionTitle = next;
+  document.title = next ? `${next} · pi desktop` : "pi desktop";
+}
+function clearAttention() {
+  setAttentionTitle("");
+}
+function flashTaskbar() {
+  try {
+    if (S.shell?.desktop && S.shell.api?.flash_window) S.shell.api.flash_window();
+  } catch {}
 }
 
 // ---------------- 系统通知（任务完成 / 失败 / 等待确认） ----------------
@@ -286,6 +550,10 @@ function showSystemNotification({ key, title, body, tag, onClick }) {
   }
   const focused = !document.hidden && document.hasFocus?.();
   if (!focused) {
+    const att = /等待确认|等待你的输入|待确认|待审批/.test(title) ? "● 待确认"
+      : /完成/.test(title) ? "✓ 已完成"
+      : /失败|中断/.test(title) ? "! 任务异常" : "";
+    if (att) { setAttentionTitle(att); flashTaskbar(); }
     try {
       if (typeof Notification !== "undefined" && Notification.permission === "granted") {
         const n = new Notification(title, { body: body || "", tag: tag || key || undefined, icon: "/icon-64.png" });
@@ -405,7 +673,7 @@ function applySettings(st) {
   const bgUrl = th?.bgImage || "";
   const bgOp = th?.bgOpacity ?? 0.25;
   if (bgUrl) {
-    bg.style.backgroundImage = `url("${bgUrl}")`;
+    bg.style.backgroundImage = `url("${assetUrl(bgUrl)}")`;
     bg.style.opacity = String(bgOp);
   } else {
     bg.style.backgroundImage = "none";
@@ -417,7 +685,7 @@ function applySettings(st) {
   // 空态封面：当前主题的 pi 头像；没有主题就用应用图标
   const em = $("emptyMark")?.querySelector("img");
   if (em) {
-    const want = activeTheme()?.piAvatar || "icon.png";
+    const want = assetUrl(activeTheme()?.piAvatar || "icon.png");
     if (em.getAttribute("src") !== want) em.setAttribute("src", want);
   }
   document.documentElement.dataset.bubble = st.chat.bubble || "gray";
@@ -443,7 +711,7 @@ function avatarFor(role) {
   // 头像跟着主题走：没有主题就用「我 / π」占位（单独设头像的入口已经下线）
   const th = activeTheme();
   const src = role === "user" ? th?.meAvatar : th?.piAvatar;
-  if (src) return `<div class="avatar" data-role="${role}"><img src="${esc(src)}" alt=""></div>`;
+  if (src) return `<div class="avatar" data-role="${role}"><img src="${esc(assetUrl(src))}" alt=""></div>`;
   return `<div class="avatar ${role === "assistant" ? "pi" : ""}" data-role="${role}">${role === "user" ? "我" : "π"}</div>`;
 }
 
@@ -546,7 +814,7 @@ function contentBlocks(m, results) {
 
 /** 空态（新会话）：封面用当前主题的 pi 头像，没有主题时用应用图标 */
 function emptyStateHtml() {
-  const src = activeTheme()?.piAvatar || "icon.png";
+  const src = assetUrl(activeTheme()?.piAvatar || "icon.png");
   return `<div class="empty"><div class="empty-mark" id="emptyMark"><img src="${esc(src)}" alt=""></div>`
     + `<h1>开始一段对话</h1><p>这个窗口直接驱动本机的 pi 会话，工具调用与桌宠状态同步。</p></div>`;
 }
@@ -556,21 +824,25 @@ const byteLength = (text) => {
   try { return new TextEncoder().encode(String(text ?? "")).length; } catch { return String(text ?? "").length; }
 };
 
-/** 从历史消息文本里拆出「附件：xxx + 代码块」与「无法读取的附件」，返回干净文本和文件列表 */
+/** 从历史消息文本里拆出「附件：xxx（+路径）+ 代码块」与「无法读取的附件」，返回干净文本和文件列表 */
 function extractAttachmentsFromText(raw) {
   let text = String(raw ?? "");
   const files = [];
-  const attachRe = /\n\n附件：([^\n]+)\n```\n([\s\S]*?)\n```(?=\n\n(?:附件：|（无法读取内容的附件：)|$)/g;
-  text = text.replace(attachRe, (_m, name, body) => {
+  const attachRe = /\n\n附件：([^\n]+)\n(?:路径：([^\n]+)\n)?```\n([\s\S]*?)\n```(?=\n\n(?:附件：|（无法读取内容的附件：)|$)/g;
+  text = text.replace(attachRe, (_m, name, path, body) => {
     const cleanName = name.trim();
-    if (cleanName) files.push({ name: cleanName, kind: "text", size: byteLength(body), text: body });
+    if (cleanName) files.push({ name: cleanName, path: (path || "").trim() || undefined, kind: "text", size: byteLength(body), text: body });
     return "";
   });
   const skippedRe = /\n\n（无法读取内容的附件：([^）]+)）/g;
   text = text.replace(skippedRe, (_m, names) => {
     for (const n of names.split("、")) {
-      const cleanName = n.trim();
-      if (cleanName) files.push({ name: cleanName, kind: "binary", size: 0 });
+      const part = n.trim();
+      if (!part) continue;
+      const idx = part.indexOf(" @ ");
+      const cleanName = (idx >= 0 ? part.slice(0, idx) : part).trim();
+      const path = (idx >= 0 ? part.slice(idx + 3) : "").trim();
+      if (cleanName) files.push({ name: cleanName, path: path || undefined, kind: "binary", size: 0 });
     }
     return "";
   });
@@ -625,8 +897,10 @@ function attachmentCardEl(a) {
   }
   const meta = el("span", "msg-file-meta");
   meta.appendChild(el("span", "msg-file-name", a.name));
-  meta.appendChild(el("span", "msg-file-size", `${fmtSize(a.size || 0)}${a.kind === "binary" ? " · 无法读取" : ""}`));
+  meta.appendChild(el("span", "msg-file-size", `${fmtSize(a.size || 0)}${a.kind === "binary" ? " · 路径引用" : ""}`));
+  if (a.path) meta.appendChild(el("span", "msg-file-path", a.path));
   card.appendChild(meta);
+  card.title = `${a.kind === "image" ? "点击查看大图" : "点击查看"}：${a.name}${a.path ? "\n" + a.path : ""}`;
   card.onclick = () => openAttachment(a);
   return card;
 }
@@ -636,6 +910,14 @@ function filesStripEl(files) {
   const box = el("div", "msg-files");
   for (const a of files) box.appendChild(attachmentCardEl(a));
   return box;
+}
+
+function addMsgCopy(root) {
+  if (!root || root.querySelector(".msg-copy")) return;
+  const b = el("button", "msg-copy", "复制");
+  b.type = "button";
+  b.title = "复制这条消息";
+  root.appendChild(b);
 }
 
 /** 构造用户消息：气泡 + 气泡下方的附件卡 + 头像 */
@@ -664,6 +946,8 @@ function renderHistory(messages) {
   if (!messages || !messages.length) {
     S.msgsEl.innerHTML = emptyStateHtml();
     restorePendingApprovalCards();
+    restoreMsgScroll(S.activePath);
+    if (S.find.open && S.find.query) { S.find.hits = []; S.find.idx = -1; updateFindCount(); }
     return;
   }
   const results = new Map();
@@ -687,9 +971,11 @@ function renderHistory(messages) {
     }
   }
   S.msgsEl.appendChild(frag);
+  for (const m of S.msgsEl.querySelectorAll(".msg.assistant")) addMsgCopy(m);
   bindCards();
   restorePendingApprovalCards();
-  scrollBottom(true);
+  restoreMsgScroll(S.activePath);
+  if (S.find.open && S.find.query) setTimeout(() => runFind(S.find.query, { keepIdx: true }), 30);
 }
 
 /** 重画消息区（切会话/重载历史）后把待审批卡补回来，避免被 innerHTML 清掉 */
@@ -780,10 +1066,121 @@ function updateToBottom() {
   btn.classList.toggle("show", far);
 }
 
+// ---------------- v1.4 会话内查找（Ctrl+F） ----------------
+function updateFindCount() {
+  const el = $("findCount");
+  if (!el) return;
+  const n = S.find.hits.length;
+  el.textContent = !S.find.query ? "" : (n ? `${S.find.idx + 1}/${n}` : "0/0");
+}
+function clearFindHits() {
+  const marks = [...document.querySelectorAll("#messages mark.find-hit")];
+  const parents = new Set();
+  for (const m of marks) {
+    const p = m.parentNode;
+    if (!p) continue;
+    parents.add(p);
+    p.replaceChild(document.createTextNode(m.textContent), m);
+  }
+  for (const p of parents) { try { p.normalize(); } catch {} }
+  S.find.hits = [];
+  S.find.idx = -1;
+}
+function resetFind(closeBar = true) {
+  clearFindHits();
+  S.find.query = "";
+  S.find.idx = -1;
+  if (closeBar) {
+    S.find.open = false;
+    const bar = $("findBar");
+    if (bar) bar.hidden = true;
+  }
+  updateFindCount();
+}
+function openFind() {
+  const bar = $("findBar");
+  if (!bar) return;
+  bar.hidden = false;
+  S.find.open = true;
+  const inp = $("findInput");
+  if (inp) {
+    const sel = String(window.getSelection?.() || "").trim();
+    if (sel && sel.length <= 80) inp.value = sel;
+    inp.focus();
+    inp.select();
+    if (inp.value) runFind(inp.value);
+  }
+}
+function closeFind() {
+  const bar = $("findBar");
+  if (bar) bar.hidden = true;
+  resetFind(true);
+}
+function gotoFindHit(idx) {
+  const hits = S.find.hits;
+  if (!hits.length) { updateFindCount(); return; }
+  S.find.idx = ((idx % hits.length) + hits.length) % hits.length;
+  for (const m of hits) m.classList.remove("current");
+  const cur = hits[S.find.idx];
+  if (cur) {
+    cur.classList.add("current");
+    try { cur.scrollIntoView({ block: "center", behavior: "smooth" }); } catch { try { cur.scrollIntoView(); } catch {} }
+  }
+  updateFindCount();
+}
+function runFind(query, opts = {}) {
+  const q = String(query ?? "").trim();
+  S.find.query = q;
+  clearFindHits();
+  if (!q || !S.msgsEl) { updateFindCount(); return; }
+  const lower = q.toLowerCase();
+  const walker = document.createTreeWalker(S.msgsEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const p = node.parentElement;
+      if (!p) return NodeFilter.FILTER_REJECT;
+      if (p.closest("script,style,textarea,input,button,select,mark.find-hit,.sr-only,[hidden]")) return NodeFilter.FILTER_REJECT;
+      if (!node.nodeValue.toLowerCase().includes(lower)) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  let n;
+  while ((n = walker.nextNode())) nodes.push(n);
+  for (const node of nodes) {
+    const text = node.nodeValue;
+    const lowText = text.toLowerCase();
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    let pos = 0;
+    while (pos <= lowText.length - lower.length) {
+      const hit = lowText.indexOf(lower, pos);
+      if (hit < 0) break;
+      if (hit > last) frag.appendChild(document.createTextNode(text.slice(last, hit)));
+      const mark = document.createElement("mark");
+      mark.className = "find-hit";
+      mark.textContent = text.slice(hit, hit + q.length);
+      frag.appendChild(mark);
+      S.find.hits.push(mark);
+      last = hit + q.length;
+      pos = last;
+    }
+    if (last === 0) continue;
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    node.parentNode?.replaceChild(frag, node);
+  }
+  updateFindCount();
+  if (!S.find.hits.length) { S.find.idx = -1; return; }
+  let start = 0;
+  if (opts.keepIdx && Number.isInteger(S.find.idx) && S.find.idx >= 0) start = Math.min(S.find.idx, S.find.hits.length - 1);
+  gotoFindHit(start);
+}
+
 // ---------------- 流式回合 ----------------
 function newTurnRoot() {
   const root = el("div", "msg assistant");
   root.innerHTML = `${avatarFor("assistant")}<div class="content"><div class="body"></div></div>`;
+  addMsgCopy(root);
   return root;
 }
 
@@ -1380,7 +1777,8 @@ function renderAttachments() {
   box.innerHTML = "";
   S.attachments.forEach((a, i) => {
     const node = el("div", "att");
-    node.title = "点击在右侧查看";
+    if (a.path) node.classList.add("has-path");
+    node.title = `${a.kind === "image" ? "点击查看大图" : "点击在右侧查看"}${a.path ? " · " + a.path : ""}`;
     if (a.kind === "image" && a.dataUrl) {
       const img = el("img");
       img.src = a.dataUrl;
@@ -1388,7 +1786,12 @@ function renderAttachments() {
     }
     const meta = el("div", "att-meta");
     meta.appendChild(el("div", "att-name", a.name));
-    meta.appendChild(el("div", "att-size", `${fmtSize(a.size)}${a.kind === "binary" ? " · 无法读取" : ""}`));
+    meta.appendChild(el("div", "att-size", `${fmtSize(a.size)}${a.kind === "binary" ? " · 路径引用" : ""}`));
+    if (a.path) {
+      const pth = el("div", "att-path", a.path);
+      pth.title = "点击在资源管理器中显示";
+      meta.appendChild(pth);
+    }
     node.appendChild(meta);
     const x = el("button", "att-x", "✕");
     x.title = "移除附件";
@@ -1401,6 +1804,7 @@ function renderAttachments() {
     node.appendChild(x);
     node.onclick = (e) => {
       if (e.target.closest(".att-x")) return;
+      if (e.target.closest(".att-path") && a.path) { openInExplorer(a.path); return; }
       openAttachment(a);
     };
     box.appendChild(node);
@@ -1418,6 +1822,129 @@ async function addFiles(fileList) {
   renderAttachments();
 }
 
+// ---------------- v1.4 路径附件 / 拖拽 / 系统集成 ----------------
+async function openInExplorer(path) {
+  try {
+    await api("/api/open-in-explorer", { method: "POST", body: { path } });
+    toast("已在资源管理器中显示");
+  } catch (e) { toast(e.message || String(e), true); }
+}
+async function openTerminal(path = S.wsRoot) {
+  try {
+    await api("/api/workspace/open-terminal", { method: "POST", body: { path } });
+    toast("已在 Windows Terminal 打开工作区");
+  } catch (e) { toast(e.message || String(e), true); }
+}
+async function copyPathInfo(path, kind = "wsl") {
+  if (!path) return;
+  try {
+    const r = await api("/api/path/convert", { method: "POST", body: { path } });
+    copyText(kind === "win" ? r.win : r.wsl, kind === "win" ? "Windows 路径已复制" : "WSL 路径已复制");
+  } catch (e) { toast(e.message || String(e), true); }
+}
+
+/** 服务端 attach-path 结果 → 前端附件对象 */
+function attachmentFromServer(att) {
+  return {
+    ...att,
+    id: Math.random().toString(36).slice(2),
+  };
+}
+
+/** 把真实路径添加为附件；遇到目录会收集起来交给调用方处理 */
+async function addPathsAsAttachments(paths, { silent = false } = {}) {
+  const list = (Array.isArray(paths) ? paths : [paths]).map((p) => {
+    if (typeof p === "string") return p;
+    return p?.pywebviewFullPath || p?.path || p?.name || "";
+  }).filter(Boolean);
+  const res = { added: 0, dirs: [], errors: [] };
+  for (const p of list.slice(0, 12)) {
+    if (S.attachments.length >= 12) { res.errors.push("附件最多 12 个"); break; }
+    try {
+      const r = await api("/api/file/attach-path", { method: "POST", body: { path: p } });
+      if (r.dir) { res.dirs.push(r); continue; }
+      if (r.ok && r.att) {
+        if (r.att.path && S.attachments.some((x) => x.path === r.att.path && x.name === r.att.name)) continue;
+        S.attachments.push(attachmentFromServer(r.att));
+        res.added++;
+      }
+    } catch (e) {
+      res.errors.push(e.message || String(e));
+    }
+  }
+  renderAttachments();
+  if (!silent && res.errors.length) toast(res.errors[0], true);
+  return res;
+}
+
+/** 拖入窗口外部文件（壳层 pywebview DOM drop 拿到真实路径后调用） */
+async function handleShellDrop(paths) {
+  if (S.gateShown) return;
+  const pt = window.__lastDropPoint;
+  const overWs = !!(pt && pt.overWorkspace && Date.now() - (pt.at || 0) < 2000);
+  if (overWs) { await handleWorkspaceDropPaths(paths); return; }
+  const res = await addPathsAsAttachments(paths);
+  if (res.dirs.length) {
+    if (!res.added && res.dirs.length === 1) {
+      const ok = await switchWorkspace(res.dirs[0].wsl);
+      if (ok) toast(`已切换到 ${res.dirs[0].name || res.dirs[0].wsl}`);
+    } else if (!res.added && res.dirs.length > 1) {
+      toast("一次只能拖入一个文件夹来切换工作区", true);
+    } else {
+      toast("已添加文件；文件夹请单独拖入以切换工作区");
+    }
+  } else if (res.added) {
+    toast(`已添加 ${res.added} 个附件`);
+  }
+}
+
+/** 拖到右侧工作区面板：工作区内文件直接打开；外部文件询问是否复制进来 */
+async function handleWorkspaceDropPaths(paths) {
+  const list = (Array.isArray(paths) ? paths : [paths]).map((p) => (typeof p === "string" ? p : p?.pywebviewFullPath || p?.path || "")).filter(Boolean);
+  if (!list.length) return;
+  const root = normPath(wsRootPath());
+  const external = [];
+  let opened = 0;
+  for (const raw of list.slice(0, 20)) {
+    try {
+      const info = await api("/api/path/convert", { method: "POST", body: { path: raw } });
+      if (!info.exists) { toast(`路径不存在：${raw}`, true); continue; }
+      if (info.isDir) { toast("目录请拖到窗口空白处或顶部工作区，以切换工作区", true); continue; }
+      const wsl = normPath(info.wsl);
+      if (root && (wsl === root || wsl.startsWith(root + "/"))) {
+        const rel = wsl.slice(root.length + 1);
+        if (rel && !opened) { openFile(rel); opened++; }
+      } else {
+        external.push({ abs: wsl, name: info.name || wsl.split("/").pop() });
+      }
+    } catch (e) { toast(e.message || String(e), true); }
+  }
+  if (!external.length) return;
+  const names = external.map((x) => x.name).slice(0, 4).join("、") + (external.length > 4 ? ` 等 ${external.length} 个文件` : "");
+  const copyOk = await appConfirm({
+    title: "复制到当前工作区",
+    message: `把 ${names} 复制到当前工作区根目录？`,
+    detail: "不会覆盖同名文件（重名自动加序号）。",
+    confirmText: "复制",
+  });
+  if (!copyOk) return;
+  try {
+    toast("正在复制文件…");
+    const r = await api("/api/workspace/copy-in", { method: "POST", body: { paths: external.map((x) => x.abs) } });
+    const copied = r.copied || [];
+    if (copied.length) {
+      toast(`已复制 ${copied.length} 个文件到当前工作区`);
+      if (copied[0]?.rel) openFile(copied[0].rel);
+      await refreshTreeDir("");
+      S.wsTree = new Map();
+      S.wsTreeOpen = new Set();
+      loadTree("", true).catch(() => {});
+    } else {
+      toast("没有文件被复制", true);
+    }
+  } catch (e) { toast(e.message || String(e), true); }
+}
+
 function buildOutgoing(text) {
   const images = S.attachments
     .filter((a) => a.kind === "image" && a.dataUrl)
@@ -1427,10 +1954,10 @@ function buildOutgoing(text) {
 
   let msg = text;
   if (textFiles.length) {
-    msg += "\n\n" + textFiles.map((f) => `附件：${f.name}\n\`\`\`\n${f.text.slice(0, MAX_TEXT)}\n\`\`\``).join("\n\n");
+    msg += "\n\n" + textFiles.map((f) => `附件：${f.name}${f.path ? `\n路径：${f.path}` : ""}\n\`\`\`\n${f.text.slice(0, MAX_TEXT)}\n\`\`\``).join("\n\n");
   }
   if (skipped.length) {
-    msg += "\n\n（无法读取内容的附件：" + skipped.map((f) => f.name).join("、") + "）";
+    msg += "\n\n（无法读取内容的附件：" + skipped.map((f) => f.path ? `${f.name} @ ${f.path}` : f.name).join("、") + "）";
   }
   return { message: msg, images, count: S.attachments.length };
 }
@@ -1692,17 +2219,23 @@ function renderSessions(groups, filter = "") {
     }
   }
 
+  if (archivedCount === 0 && S.showArchived) S.showArchived = false;
   if (!shown) {
     box.appendChild(el("div", "group-label", q ? "没有匹配的会话"
       : (onlyCurrent ? "当前工作区还没有会话"
-        : (archivedCount && !S.showArchived ? "还没有会话（有已归档会话，点「归档」查看）" : "还没有会话"))));
+        : (archivedCount && !S.showArchived ? `还没有会话（有 ${archivedCount} 个已归档，点归档图标查看）` : "还没有会话"))));
   }
   const ab = $("archivedToggle");
   if (ab) {
+    ab.hidden = archivedCount === 0;
     ab.classList.toggle("on", S.showArchived);
-    ab.textContent = archivedCount ? `归档 ${archivedCount}` : "归档";
-    ab.title = S.showArchived ? "隐藏已归档会话" : "显示已归档会话";
+    ab.title = S.showArchived ? "隐藏已归档会话" : `查看已归档会话（${archivedCount} 个，不删除）`;
+    ab.setAttribute("aria-pressed", S.showArchived ? "true" : "false");
+    const cnt = $("archCount");
+    if (cnt) cnt.textContent = String(archivedCount);
   }
+  const banner = $("archivedBanner");
+  if (banner) banner.hidden = !(S.showArchived && archivedCount > 0);
   const oc = $("onlyCurrentToggle");
   if (oc) {
     oc.classList.toggle("on", onlyCurrent);
@@ -1789,7 +2322,10 @@ function openWsManageMenu(x, y, g) {
     }
     openWorkspacePanel();
   }, { disabled: busy, title: busy ? "任务运行中，暂不能切换工作区" : "" });
-  add("复制工作区路径", () => copyText(g.cwd || "", "路径已复制"));
+  add("复制 WSL 路径", () => copyPathInfo(g.cwd, "wsl"));
+  add("复制 Windows 路径", () => copyPathInfo(g.cwd, "win"));
+  add("在资源管理器中打开", () => openInExplorer(g.cwd));
+  add("在 Windows Terminal 打开", () => openTerminal(g.cwd));
   m.appendChild(el("div", "sess-menu-sep"));
   const total = Number(g.total ?? (g.sessions || []).length) || 0;
   add(`移除工作区并清理对话（${total} 条）…`, () => deleteWorkspaceGroup(g), {
@@ -1811,11 +2347,14 @@ async function deleteWorkspaceGroup(g) {
   if (isBusy()) return toast("当前有任务在运行，暂不能删除工作区", true);
   const total = Number(g.total ?? (g.sessions || []).length) || 0;
   const name = g.project || g.cwd;
-  const ok = confirm(
-    `从左侧栏移除工作区「${name}」并删除其中的对话？\n\n` +
-    `仅删除该工作区内（含子目录）的 ${total} 条对话记录；不会删除任何文件夹或项目文件。\n\n` +
-    `路径：${g.cwd}\n\n确定继续？`
-  );
+  const ok = await appConfirm({
+    title: "移除工作区并清理对话",
+    message: `从左侧栏移除工作区「${name}」并删除其中的对话？`,
+    detail: `仅删除该工作区内（含子目录）的 ${total} 条对话记录；不会删除任何文件夹或项目文件。`,
+    path: g.cwd,
+    confirmText: "删除对话并移除",
+    danger: true,
+  });
   if (!ok) return;
   try {
     toast("正在删除工作区…");
@@ -1853,6 +2392,8 @@ function openSessMenu(x, y, s) {
   add(s.archived ? "取消归档" : "归档", () => updateSessionMeta(s.id, { archived: !s.archived }));
   m.appendChild(el("div", "sess-menu-sep"));
   add("导出 Markdown", () => exportSession(s, "md"));
+  add("导出 HTML", () => exportSession(s, "html"));
+  add("复制为 Markdown", () => copySessionMarkdown(s));
   add("导出原始 jsonl", () => exportSession(s, "jsonl"));
   m.appendChild(el("div", "sess-menu-sep"));
   add("删除对话", () => deleteSession(s.path), true);
@@ -1922,6 +2463,14 @@ async function exportSession(s, format = "md") {
   }
 }
 
+async function copySessionMarkdown(s) {
+  if (!s) return;
+  try {
+    const r = await api("/api/sessions/markdown", { method: "POST", body: { path: s.path } });
+    await copyText(r.markdown || "", "会话 Markdown 已复制");
+  } catch (e) { toast(e.message, true); }
+}
+
 async function loadSessions() {
   const data = await api("/api/sessions");
   S.sessions = data.groups || [];
@@ -1968,6 +2517,8 @@ async function openSession(path) {
   const prev = S.activePath;
   const prevId = S.currentSessionId;
   saveDraft(prev);
+  captureMsgScroll(prev);
+  resetFind(false);
   S.switching = true;
   S.activePath = path;          // 先高亮，不等后端
   S.currentSessionId = findSessionByPath(path)?.id || null;
@@ -2022,7 +2573,14 @@ function toggleManage() {
 }
 
 async function deleteSession(path) {
-  if (!confirm("删除这个对话？\n\n会话文件会一起删掉，不可恢复。")) return;
+  const ok = await appConfirm({
+    title: "删除对话",
+    message: "删除这个对话？",
+    detail: "会话文件会一起删掉，不可恢复。",
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api(`/api/sessions?path=${encodeURIComponent(path)}`, { method: "DELETE" });
     toast("对话已删除");
@@ -2040,6 +2598,8 @@ async function newChat() {
   try {
     if (S.switching && S.switchPromise) await S.switchPromise;
     saveDraft(S.activePath);
+    captureMsgScroll(S.activePath);
+    resetFind(false);
     await api("/api/sessions/new", { method: "POST", body: {} });
     S.activePath = null;
     S.currentSessionId = null;
@@ -2273,6 +2833,12 @@ async function openWsMenu() {
   panelBtn.onclick = (e) => { e.stopPropagation(); closeWsMenu(); openWorkspacePanel(); };
   m.appendChild(panelBtn);
 
+  const termBtn = el("button", "ws-act");
+  termBtn.type = "button";
+  termBtn.innerHTML = `<span class="ico sm ico-code" aria-hidden="true"></span><span>在 Windows Terminal 打开当前工作区</span>`;
+  termBtn.onclick = (e) => { e.stopPropagation(); closeWsMenu(); openTerminal(S.wsRoot); };
+  m.appendChild(termBtn);
+
   const custom = el("div", "ws-custom");
   const inp = el("input", "text-input");
   inp.type = "text";
@@ -2299,9 +2865,12 @@ async function openWsMenu() {
 async function switchWorkspace(path, opts = {}) {
   closeWsMenu();
   if (isBusy() || S.wsBusy) { toast("当前有任务在运行，暂不能切换工作区", true); return false; }
-  if (!guardUnsaved()) return false;
+  if (!(await guardUnsaved())) return false;
   toast("正在切换工作区…");
   try {
+    saveDraft(S.activePath);
+    captureMsgScroll(S.activePath);
+    resetFind(false);
     const r = await api("/api/workspace", { method: "POST", body: { cwd: path } });
     S.wsRoot = r.cwd || path;
     S.currentWorkspace = S.wsRoot;
@@ -2683,11 +3252,14 @@ function openFpMenu(x, y, target) {
   const items = [];
   if (target.kind === "file") {
     items.push({ label: "打开", icon: "file", fn: () => openFile(target.rel) });
+    items.push({ label: "用默认程序打开", icon: "export", fn: () => openExternalFile(abs) });
+    items.push({ label: "在资源管理器中显示", icon: "folder", fn: () => openInExplorer(abs) });
     items.push({ sep: true });
     items.push({ label: "重命名", icon: "edit", disabled: busy, title: busy ? busyTitle : "", fn: () => startInline("rename", parentOfRel(target.rel), target) });
     items.push({ label: "删除", icon: "trash", danger: true, disabled: busy, title: busy ? busyTitle : "", fn: () => deleteTreeEntry(target) });
     items.push({ sep: true });
-    items.push({ label: "复制路径", icon: "copy", fn: () => copyText(abs, "路径已复制") });
+    items.push({ label: "复制 WSL 路径", icon: "copy", fn: () => copyPathInfo(abs, "wsl") });
+    items.push({ label: "复制 Windows 路径", icon: "copy", fn: () => copyPathInfo(abs, "win") });
     items.push({ label: "复制相对路径", fn: () => copyText(target.rel, "相对路径已复制") });
   } else if (target.kind === "dir") {
     const open = S.wsTreeOpen.has(target.rel);
@@ -2706,13 +3278,21 @@ function openFpMenu(x, y, target) {
       if (ok) openWorkspacePanel();
     }});
     items.push({ sep: true });
+    items.push({ label: "在资源管理器中显示", icon: "folder", fn: () => openInExplorer(abs) });
+    items.push({ label: "在 Windows Terminal 打开", icon: "code", fn: () => openTerminal(abs) });
     items.push({ label: "重命名", icon: "edit", disabled: busy, title: busy ? busyTitle : "", fn: () => startInline("rename", parentOfRel(target.rel), target) });
     items.push({ label: "删除", icon: "trash", danger: true, disabled: busy, title: busy ? busyTitle : "", fn: () => deleteTreeEntry(target) });
     items.push({ sep: true });
-    items.push({ label: "复制路径", icon: "copy", fn: () => copyText(abs, "路径已复制") });
+    items.push({ label: "复制 WSL 路径", icon: "copy", fn: () => copyPathInfo(abs, "wsl") });
+    items.push({ label: "复制 Windows 路径", icon: "copy", fn: () => copyPathInfo(abs, "win") });
   } else {
     items.push({ label: "新建文件", icon: "file", disabled: busy, title: busy ? busyTitle : "", fn: () => startInline("new-file", "") });
     items.push({ label: "新建文件夹", icon: "folder", disabled: busy, title: busy ? busyTitle : "", fn: () => startInline("new-dir", "") });
+    items.push({ sep: true });
+    items.push({ label: "在资源管理器中打开", icon: "folder", fn: () => openInExplorer(abs) });
+    items.push({ label: "在 Windows Terminal 打开", icon: "code", fn: () => openTerminal(abs) });
+    items.push({ label: "复制 WSL 路径", icon: "copy", fn: () => copyPathInfo(abs, "wsl") });
+    items.push({ label: "复制 Windows 路径", icon: "copy", fn: () => copyPathInfo(abs, "win") });
     items.push({ sep: true });
     items.push({ label: "刷新", icon: "refresh", fn: () => {
       S.wsTree = new Map();
@@ -3434,7 +4014,7 @@ function resolveMdAsset(src, filePath) {
   if (raw.startsWith("//")) return "https:" + raw;
   if (/^mailto:/i.test(raw)) return raw;
   const abs = resolveRelPath(dirnamePosix(filePath), raw);
-  return `/api/asset/file?path=${encodeURIComponent(abs)}`;
+  return assetUrl(`/api/asset/file?path=${encodeURIComponent(abs)}`);
 }
 
 function fileMetaText(d, lineNo = 0) {
@@ -3512,9 +4092,17 @@ function fpBodyOf(tab) {
 }
 
 function switchFpTab(tab, { skipLoad = false } = {}) {
+  const dirty = S.fpTab === "file" && tab !== "file" && S.fpFile.editing && S.fpFile.dirty;
+  if (dirty) {
+    guardUnsaved().then((ok) => { if (ok) switchFpTabNow(tab, { skipLoad }); });
+    return;
+  }
+  switchFpTabNow(tab, { skipLoad });
+}
+
+function switchFpTabNow(tab, { skipLoad = false } = {}) {
   const prevTab = S.fpTab;
   if (prevTab === "file" && tab !== "file") {
-    if (!guardUnsaved()) return;
     if (S.fpFile.data && $("fpBody")?.classList.contains("fp-editing")) {
       renderFpFile({ keepScroll: true });
     }
@@ -3571,6 +4159,11 @@ function openWorkspacePanel() {
 /** 输入框里导入的附件（浏览器 File 对象，没有本地路径）直接在右侧预览 */
 function openAttachment(a) {
   if (!a) return;
+  if (a.path && a.kind === "binary") { openExternalFile(a.path); return; }
+  if (a.kind === "image" && a.dataUrl) {
+    openImageLightbox({ src: a.dataUrl, name: a.name, path: a.path || "", size: a.size || 0 });
+    return;
+  }
   showFilePanel(a.name, a.name);
   S.fpPath = null;
   const kindLabel = a.kind === "image" ? "图片" : a.kind === "text" ? "文本" : "二进制";
@@ -3735,7 +4328,11 @@ function renderFileToolbar() {
     bar.appendChild(mk("编辑", "edit", { disabled: !canEdit, title, onclick: enterEdit }));
   }
   if (d.kind === "image") {
-    bar.appendChild(mk(S.fpFile.imgActual ? "适应" : "原尺寸", S.fpFile.imgActual ? "zoom-out" : "zoom-in", { active: !!S.fpFile.imgActual, title: "切换适应宽度 / 原始尺寸", onclick: () => { S.fpFile.imgActual = !S.fpFile.imgActual; renderFpFile({ keepScroll: true }); renderFileToolbar(); } }));
+    bar.appendChild(mk("查看原图", "zoom-in", { title: "弹出原图查看器", onclick: () => openImageLightbox({ src: assetUrl(d.asset), name: d.name, path: d.path, size: d.size }) }));
+  }
+  if (d.path && !d.dir) {
+    bar.appendChild(mk("定位", "folder", { title: "在资源管理器中显示", onclick: () => openInExplorer(d.path) }));
+    bar.appendChild(mk("外部打开", "export", { title: "用 Windows 默认程序打开", onclick: () => openExternalFile(d.path) }));
   }
 }
 
@@ -3798,16 +4395,13 @@ function renderFpFile({ keepScroll = true, scrollToLine = false } = {}) {
   }
 
   if (d.kind === "image") {
-    const wrap = el("div", "fp-img-wrap" + (S.fpFile.imgActual ? " actual" : ""));
+    const wrap = el("div", "fp-img-wrap");
+    wrap.title = "点击查看原图";
     const img = el("img");
-    img.src = d.asset;
+    img.src = assetUrl(d.asset);
     img.alt = d.name;
     wrap.appendChild(img);
-    wrap.onclick = () => {
-      S.fpFile.imgActual = !S.fpFile.imgActual;
-      wrap.classList.toggle("actual", S.fpFile.imgActual);
-      renderFileToolbar();
-    };
+    wrap.onclick = () => openImageLightbox({ src: assetUrl(d.asset), name: d.name, path: d.path, size: d.size });
     const onLoad = () => { d._dims = `${img.naturalWidth}×${img.naturalHeight}`; updateFileMeta(d, S.fpFile.lineNo); };
     img.addEventListener("load", onLoad);
     if (img.complete && img.naturalWidth) onLoad();
@@ -3952,11 +4546,7 @@ function abandonEdit() {
   toast("已放弃修改");
 }
 
-function exitEdit() {
-  if (!S.fpFile.editing) return;
-  if (S.fpFile.dirty) {
-    if (!confirm("有未保存的修改，放弃并退出编辑？")) return;
-  }
+function exitEditNow() {
   if (S.fpFile.data) S.fpFile.data.text = S.fpFile.savedText;
   S.fpFile.editing = false;
   S.fpFile.dirty = false;
@@ -3965,9 +4555,26 @@ function exitEdit() {
   updateTitleDirty();
 }
 
-function guardUnsaved() {
+function exitEdit() {
+  if (!S.fpFile.editing) return;
+  if (!S.fpFile.dirty) { exitEditNow(); return; }
+  appConfirm({
+    title: "退出编辑",
+    message: "有未保存的修改，放弃并退出编辑？",
+    confirmText: "放弃修改",
+    danger: true,
+  }).then((ok) => { if (ok) exitEditNow(); });
+}
+
+async function guardUnsaved() {
   if (!(S.fpTab === "file" && S.fpFile.editing && S.fpFile.dirty)) return true;
-  if (!confirm("当前文件有未保存的修改，确定放弃吗？")) return false;
+  const ok = await appConfirm({
+    title: "放弃未保存的修改",
+    message: "当前文件有未保存的修改，确定放弃吗？",
+    confirmText: "放弃修改",
+    danger: true,
+  });
+  if (!ok) return false;
   if (S.fpFile.data) S.fpFile.data.text = S.fpFile.savedText;
   S.fpFile.editing = false;
   S.fpFile.dirty = false;
@@ -4065,7 +4672,15 @@ async function undoSave(d, prevContent, expectedHash) {
 async function reloadCurrentFile() {
   const d = S.fpFile.data;
   if (!d || !d.path) return;
-  if (S.fpFile.dirty && !confirm("放弃未保存的修改并重新加载？")) return;
+  if (S.fpFile.dirty) {
+    const ok = await appConfirm({
+      title: "重新加载文件",
+      message: "放弃未保存的修改并重新加载？",
+      confirmText: "放弃并重新加载",
+      danger: true,
+    });
+    if (!ok) return;
+  }
   try {
     const fresh = await api(`/api/file?path=${encodeURIComponent(d.path)}`);
     S.fpFile.data = fresh;
@@ -4110,7 +4725,7 @@ async function openFile(path, opts = {}) {
   const raw = String(path ?? "");
   const fallbackName = raw.split("/").pop() || "文件";
   if (S.fpFile.editing && S.fpFile.dirty) {
-    if (!guardUnsaved()) return;
+    if (!(await guardUnsaved())) return;
   }
   S.fpFile.editing = false;
   S.fpFile.dirty = false;
@@ -4153,7 +4768,14 @@ async function openFile(path, opts = {}) {
 }
 
 function closeFilePanel() {
-  if (!guardUnsaved()) return;
+  if (S.fpTab === "file" && S.fpFile.editing && S.fpFile.dirty) {
+    guardUnsaved().then((ok) => { if (ok) closeFilePanelNow(); });
+    return;
+  }
+  closeFilePanelNow();
+}
+
+function closeFilePanelNow() {
   if (S.fpFile.data && $("fpBody")?.classList.contains("fp-editing")) {
     renderFpFile({ keepScroll: true });
   }
@@ -4473,10 +5095,21 @@ async function changeAction(runId, action, path, force = false) {
     const data = await api(`/api/workbench/run/${encodeURIComponent(runId)}/changes/${action}`, { method: "POST", body });
     if (data.ok === false && data.stale) {
       const names = (data.skipped || []).map((s) => `- ${s.relPath || s.path}：${changeReasonLabel(s.reason)}`).join("\n");
-      if (confirm(`以下文件在运行后又被修改过，回滚会覆盖当前内容：\n${names}\n\n确定强制回滚吗？`)) retryForce = true;
+      retryForce = await appConfirm({
+        title: "强制回滚",
+        message: "以下文件在运行后又被修改过，回滚会覆盖当前内容：",
+        detail: names,
+        confirmText: "确定强制回滚",
+        danger: true,
+      });
     } else if (data.skipped && data.skipped.length) {
       const names = data.skipped.map((s) => `- ${s.relPath || s.path}：${changeReasonLabel(s.reason)}${s.error ? `（${s.error}）` : ""}`).join("\n");
-      alert(`部分文件未回滚（已回滚 ${data.rolledBack?.length || 0} 个）：\n${names}`);
+      await appAlert({
+        title: "部分文件未回滚",
+        message: `已回滚 ${data.rolledBack?.length || 0} 个，以下文件未回滚：`,
+        detail: names,
+        confirmText: "知道了",
+      });
     } else if (action === "accept") {
       toast("已接受");
     } else if (action === "rollback" && data.rolledBack?.length) {
@@ -4914,7 +5547,7 @@ function skinById(id) {
 
 function skinHeadHtml(s) {
   if (!s) return "";
-  const src = s.head || `/api/pet/skin-head/${encodeURIComponent(s.id)}`;
+  const src = assetUrl(s.head || `/api/pet/skin-head/${encodeURIComponent(s.id)}`);
   return `<img class="ts-face skin-head" src="${esc(src)}" alt="" loading="lazy">`;
 }
 
@@ -5514,7 +6147,7 @@ function renderConnPop() {
     ["pi 进程", pi.alive ? `pid ${pi.pid || "?"} · 重启 ${pi.restarts || 0} 次 · RPC ${pi.rpcLastMs ?? "—"}ms` : (pi.starting ? "启动中" : "未运行"), pi.alive ? "ok" : "bad"],
     ["WS 客户端", hd?.ws ? String(hd.ws.clients ?? 1) : "—", ""],
     ["桌宠", petLabel, S.petRunning ? "ok" : ""],
-    ["壳 / 桌面端", S.shell.desktop ? `桌面端 v${S.shell.info?.version || sd.version || "1.3.0"}` : "浏览器调试", S.shell.desktop ? "ok" : ""],
+    ["壳 / 桌面端", S.shell.desktop ? `桌面端 v${S.shell.info?.version || sd.version || "1.3.1"}` : "浏览器调试", S.shell.desktop ? "ok" : ""],
   ];
   const stall = hd?.stall;
   const html = [
@@ -5589,7 +6222,7 @@ async function refreshDiagnostics() {
     const piLabel = { connected: "已连接", starting: "启动中", restarting: "重启中", disconnected: "已断开" }[S.piState] || S.piState;
     const pi = hd?.pi || {};
     const rows = [
-      ["壳（桌面端）", S.shell.desktop ? `桌面端 v${S.shell.info?.version || sd.version || "1.3.0"}` : "浏览器调试（非桌面端）", S.shell.desktop ? "ok" : "starting"],
+      ["壳（桌面端）", S.shell.desktop ? `桌面端 v${S.shell.info?.version || sd.version || "1.3.1"}` : "浏览器调试（非桌面端）", S.shell.desktop ? "ok" : "starting"],
       ["服务连接（WS）", svcLabel + (S.svcReason ? ` · ${S.svcReason}` : "") + (hd?.ws ? ` · ${hd.ws.clients ?? 1} 客户端` : ""), S.svcState === "online" ? "ok" : S.svcState === "offline" ? "bad" : "starting"],
       ["后端", hd ? `v${hd.version || "?"} · pid ${hd.pid || "?"} · ${Math.round((hd.uptimeMs || 0) / 1000)}s · 事件循环延迟 ${hd.eventLoopLagMs ?? 0}ms` : (S.oldBackend ? "版本过旧或不可达" : "不可达"), hd ? "ok" : "bad"],
       ["pi", pi.alive ? `已连接 · pid ${pi.pid || "?"} · 重启 ${pi.restarts || 0} 次 · RPC ${pi.rpcLastMs ?? "—"}ms` : (pi.starting ? "启动中" : "已断开"), pi.alive ? "ok" : "bad"],
@@ -5599,7 +6232,7 @@ async function refreshDiagnostics() {
     links.innerHTML = rows.map(([k, v, cls]) => `<div class="diag-row"><span class="dk">${esc(k)}</span><span class="dv ${cls || ""}">${esc(v)}</span></div>`).join("");
   }
   const ver = $("diagVersion");
-  if (ver) ver.textContent = `前端 v1.3.0 · 后端 ${hd ? "v" + hd.version : "—"} · 端口 ${location.port || "80"}${S.shell.desktop ? " · 桌面端" : " · 调试模式"}`;
+  if (ver) ver.textContent = `前端 v1.3.1 · 后端 ${hd ? "v" + hd.version : "—"} · 端口 ${location.port || "80"}${S.shell.desktop ? " · 桌面端" : " · 调试模式"}`;
   const wsl = $("diagWsl");
   if (wsl) {
     const w = sd.wsl || null;
@@ -5646,13 +6279,6 @@ async function refreshDiagnostics() {
     hist.innerHTML = list.length
       ? list.map((h) => `<div class="diag-row"><span class="dk">${esc(fmtClock(h.at))} · ${esc(h.type || "")}</span><span class="dv">${esc(h.reason || h.error || h.source || (h.restarts ? "restarts " + h.restarts : ""))}</span></div>`).join("")
       : '<div class="set-val">暂无卡死或重载记录</div>';
-  }
-  const probes = $("diagProbes");
-  if (probes) {
-    const list = (sd.probes || []).slice().reverse();
-    probes.innerHTML = list.length
-      ? list.map((p) => `<div class="probe-item${p.ok ? "" : " bad"}"><span>${esc(fmtClock(p.at))} · ${esc(p.ok ? "在线" : (p.reason || "失败"))}${p.detail ? " · " + esc(String(p.detail).slice(0, 60)) : ""}</span><span>${p.latencyMs || 0}ms</span></div>`).join("")
-      : '<div class="set-val">暂无探测记录（壳端 watchdog 每 4 秒探测一次）</div>';
   }
   // 桌面端设置
   const ds = sd.settings || S.shell.info?.settings || null;
@@ -5931,7 +6557,7 @@ function themeRightHtml(t) {
   const isDefault = !t.id;
   const faces = isDefault
     ? `<span class="ts-face empty"></span><span class="ts-face empty"></span>`
-    : `<img class="ts-face" src="${esc(t.piAvatar)}" alt="pi"><img class="ts-face" src="${esc(t.meAvatar)}" alt="me">`;
+    : `<img class="ts-face" src="${esc(assetUrl(t.piAvatar))}" alt="pi"><img class="ts-face" src="${esc(assetUrl(t.meAvatar))}" alt="me">`;
   const hue = isDefault
     ? `<span class="ts-hue none"></span>`
     : `<span class="ts-hue" style="--h:${Number(t.hue) || 220}"></span>`;
@@ -6143,7 +6769,7 @@ function tdReset(theme = null) {
   for (const [k, [boxId, label]] of Object.entries(PICK_META)) {
     const box = $(boxId);
     const url = theme ? (k === "bg" ? theme.bgImage : theme[k]) : "";
-    box.innerHTML = url ? `<img src="${esc(url)}" alt="${esc(label)}">` : `<span>${esc(label)}</span>`;
+    box.innerHTML = url ? `<img src="${esc(assetUrl(url))}" alt="${esc(label)}">` : `<span>${esc(label)}</span>`;
     box.classList.toggle("avatar", k !== "bg" && !!url);
   }
   // 初始名字基于现有主题数 + 1（如已有 4 套 -> 自定义主题5）
@@ -6692,7 +7318,15 @@ function bindSettingsEvents() {
   };
   $("balSave").onclick = async () => {
     const providers = collectBalanceProviders();
-    if (!providers.length && !confirm("没有供应商，保存后余额查询将不可用，继续吗？")) return;
+    if (!providers.length) {
+      const ok = await appConfirm({
+        title: "余额查询不可用",
+        message: "当前没有供应商，保存后余额查询将不可用。",
+        detail: "确定继续保存吗？",
+        confirmText: "继续保存",
+      });
+      if (!ok) return;
+    }
     $("balSave").disabled = true;
     try {
       S.balance = await api("/api/pet/balance", { method: "POST", body: { providers } });
@@ -6822,6 +7456,7 @@ function bindSettingsEvents() {
       toast("重启后端需在桌面端使用；调试实例请在终端重启", true);
     }
   };
+  $("diagReload").onclick = () => { refreshWindow(); };
   $("diagOpenLogs").onclick = async () => {
     try {
       if (S.shell.desktop && S.shell.api && S.shell.api.open_logs) {
@@ -6840,7 +7475,7 @@ function bindSettingsEvents() {
       `页面: ${location.href}`,
       `服务连接: ${S.svcState}${S.svcReason ? " (" + S.svcReason + ")" : ""}`,
       `pi 状态: ${S.piState}${S.piReason ? " (" + S.piReason + ")" : ""}`,
-      `桌面端: ${S.shell.desktop ? (sd.version || "1.3.0") : "浏览器调试"}`,
+      `桌面端: ${S.shell.desktop ? (sd.version || "1.3.1") : "浏览器调试"}`,
       `壳设置: ${JSON.stringify(sd.settings || {})}`,
       `壳探测: ${JSON.stringify((sd.probes || []).slice(-20))}`,
       `健康详情: ${JSON.stringify(hd || { error: S.oldBackend ? "后端版本过旧" : "不可达" }, null, 2)}`,
@@ -6914,6 +7549,41 @@ function bind() {
     S.showArchived = !S.showArchived;
     renderSessions(S.sessions, $("search").value);
   };
+  $("archivedBack").onclick = () => {
+    S.showArchived = false;
+    renderSessions(S.sessions, $("search").value);
+  };
+  $("imageViewerClose").onclick = () => closeImageLightbox();
+  $("imageViewerActual").onclick = () => {
+    if (!S.imageViewer) return;
+    layoutImageLightbox(!S.imageViewer.actual);
+  };
+  $("imageViewerExplorer").onclick = () => { if (S.imageViewer?.path) openInExplorer(S.imageViewer.path); };
+  $("imageViewerOpen").onclick = () => { if (S.imageViewer?.path) openExternalFile(S.imageViewer.path); };
+  $("imageViewerImg").addEventListener("dblclick", () => {
+    if (!S.imageViewer) return;
+    layoutImageLightbox(!S.imageViewer.actual);
+  });
+  $("imageViewerOverlay").addEventListener("mousedown", (e) => {
+    if (e.target === $("imageViewerOverlay")) closeImageLightbox();
+  });
+  window.addEventListener("resize", () => {
+    if (S.imageViewer && $("imageViewerOverlay") && !$("imageViewerOverlay").hidden) {
+      layoutImageLightbox(!!S.imageViewer.actual);
+    }
+  });
+  document.addEventListener("click", (e) => {
+    const img = e.target.closest?.("#messages .body img");
+    if (!img) return;
+    e.preventDefault(); e.stopPropagation();
+    openImageLightbox({ src: img.currentSrc || img.src, name: img.alt || "图片" });
+  });
+  $("appDialogOk").onclick = () => closeAppDialog(true);
+  $("appDialogCancel").onclick = () => closeAppDialog(false);
+  $("appDialogClose").onclick = () => closeAppDialog(false);
+  $("appDialogOverlay").addEventListener("mousedown", (e) => {
+    if (e.target === $("appDialogOverlay")) closeAppDialog(false);
+  });
   $("onlyCurrentToggle").onclick = () => {
     S.onlyCurrent = !S.onlyCurrent;
     lsSet("pi.sess.onlyCurrent", S.onlyCurrent);
@@ -6939,10 +7609,14 @@ function bind() {
   });
   window.addEventListener("online", () => { if (!S.ws || S.ws.readyState > 1) reconnectNow(true); });
   window.addEventListener("focus", () => {
+    clearAttention();
     if (!S.ws || S.ws.readyState > 1) reconnectNow(true);
     else if (Date.now() - S.lastMsgAt > 20000) {
       try { S.ws.send(JSON.stringify({ type: "ping" })); } catch {}
     }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") clearAttention();
   });
   $("openSettings").onclick = openSettings;
   $("workspaceOpenBtn").onclick = () => { openWorkspacePanel(); };
@@ -6990,14 +7664,9 @@ function bind() {
   $("attachBtn").onclick = async () => {
     if (S.shell.desktop && S.shell.caps.includes("pick_files")) {
       try {
-        const paths = await S.shell.api.pick_files(false);
+        const paths = await S.shell.api.pick_files(true);
         if (Array.isArray(paths) && paths.length) {
-          const r = await api("/api/file/from-path", { method: "POST", body: { path: paths[0] } });
-          const bin = atob(r.base64 || "");
-          const arr = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-          const f = new File([arr], r.name || "file", { type: r.mimeType || "" });
-          await addFiles([f]);
+          await addPathsAsAttachments(paths);
           return;
         }
         if (Array.isArray(paths)) return; // 用户取消
@@ -7021,7 +7690,27 @@ function bind() {
   ["dragleave", "drop"].forEach((ev) =>
     box.addEventListener(ev, (e) => { e.preventDefault(); box.classList.remove("dragover"); })
   );
-  box.addEventListener("drop", (e) => { if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files); });
+  box.addEventListener("drop", (e) => {
+    // 桌面端由壳层拿真实路径后走 __handleShellDrop；壳层拖放未就绪时回退 File 读取
+    if (S.shell.desktop && S.shell.caps.includes("drop_paths") && S.shell.dropReady) return;
+    if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+  });
+
+  // 右侧工作区面板拖入文件
+  const wsBody = $("fpWorkspaceBody");
+  if (wsBody) {
+    ["dragenter", "dragover"].forEach((ev) =>
+      wsBody.addEventListener(ev, (e) => { e.preventDefault(); wsBody.classList.add("dragover"); })
+    );
+    ["dragleave", "drop"].forEach((ev) =>
+      wsBody.addEventListener(ev, (e) => { e.preventDefault(); wsBody.classList.remove("dragover"); })
+    );
+    wsBody.addEventListener("drop", (e) => {
+      if (e.dataTransfer?.files?.length) e.preventDefault();
+      if (S.shell.desktop && S.shell.caps.includes("drop_paths") && S.shell.dropReady) return;
+      toast("拖入外部文件复制到工作区仅桌面端支持；浏览器请用文件面板", true);
+    });
+  }
 
   // 模型 / 思考：合并后的单个选择器
   $("modelPickerBtn").onclick = (e) => { e.stopPropagation(); closeInputMenu(); toggleModelPicker(); };
@@ -7246,6 +7935,73 @@ function bind() {
     window.addEventListener("resize", () => { applyLayoutWidths(); updateComposerAdaptive(); });
   } catch {}
 
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest?.(".msg-copy");
+    if (!btn) return;
+    e.preventDefault(); e.stopPropagation();
+    const msg = btn.closest(".msg");
+    if (!msg) return;
+    const clone = msg.cloneNode(true);
+    clone.querySelectorAll(".msg-copy,.avatar").forEach((n) => n.remove());
+    copyText((clone.textContent || "").replace(/[ \t]+\n/g, "\n").trim(), "消息已复制");
+  });
+
+  // ---- v1.4 刷新快捷键 / 会话内查找 / 剪贴板截图 ----
+  document.addEventListener("keydown", (e) => {
+    const key = String(e.key || "").toLowerCase();
+    if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && !e.altKey && key === "r")) {
+      e.preventDefault();
+      if (!e.repeat) refreshWindow();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "f") {
+      e.preventDefault();
+      openFind();
+    }
+  });
+  $("findInput").addEventListener("input", (e) => {
+    S.find.idx = -1;
+    runFind(e.target.value);
+  });
+  $("findInput").addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); gotoFindHit(S.find.idx + (e.shiftKey ? -1 : 1)); }
+    else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+  });
+  $("findPrev").onclick = () => gotoFindHit(S.find.idx - 1);
+  $("findNext").onclick = () => gotoFindHit(S.find.idx + 1);
+  $("findClose").onclick = () => closeFind();
+  $("input").addEventListener("paste", (e) => {
+    const items = [...(e.clipboardData?.items || [])];
+    const imgs = items.filter((it) => it.kind === "file" && /^image\//i.test(it.type || ""));
+    if (!imgs.length) return;
+    const files = imgs.map((it) => it.getAsFile()).filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+    toast(`已粘贴 ${files.length} 张图片`);
+  });
+
+  // 拖拽时记录落点，供壳层拿到真实路径后决定是附件还是工作区操作
+  document.addEventListener("dragover", (e) => {
+    window.__lastDropPoint = {
+      x: e.clientX, y: e.clientY,
+      overComposer: !!e.target.closest?.(".composer-box"),
+      overWorkspace: !!e.target.closest?.("#fpWorkspaceBody"),
+      at: Date.now(),
+    };
+  }, true);
+  document.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); }, false);
+  document.addEventListener("drop", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+    window.__lastDropPoint = {
+      x: e.clientX, y: e.clientY,
+      overComposer: !!e.target.closest?.(".composer-box"),
+      overWorkspace: !!e.target.closest?.("#fpWorkspaceBody"),
+      at: Date.now(),
+    };
+  }, true);
+
   // Ctrl +/-/0 调字号
   document.addEventListener("keydown", async (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
@@ -7284,6 +8040,7 @@ function bind() {
     else openQuickOpen();
   }
   window.addEventListener("beforeunload", (e) => {
+    saveRefreshState();
     if (S.fpTab === "file" && S.fpFile.editing && S.fpFile.dirty) {
       e.preventDefault();
       e.returnValue = "";
@@ -7292,6 +8049,9 @@ function bind() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (!$("appDialogOverlay").hidden) { closeAppDialog(false); return; }
+      if (!$("imageViewerOverlay").hidden) { closeImageLightbox(); return; }
+      if (S.find.open && document.activeElement?.id !== "findInput") { closeFind(); return; }
       if (!$("piUpdateOverlay").hidden) closePiUpdatePrompt();
       else if (!$("conflictOverlay").hidden) closeConflict();
       else if (!$("dirPickerOverlay").hidden) closeModalFocus($("dirPickerOverlay"));
@@ -7314,6 +8074,9 @@ function bind() {
 
   // 供 Windows 壳的托盘/原生通知/桌宠菜单点击时调用
   window.__newChat = () => newChat();
+  window.__refreshWindow = () => refreshWindow();
+  window.__shellDropReady = () => { S.shell.dropReady = true; };
+  window.__handleShellDrop = (paths) => { S.shell.dropReady = true; handleShellDrop(paths); };
   window.__openApprovalCenter = (id = null) => openApprovalCenter(id).catch(() => {});
   window.__focusFromNotification = (sessionFile = null) => focusSessionForNotification(sessionFile);
   window.__refreshWorkbench = () => refreshSnapshot().catch(() => {});
@@ -7383,6 +8146,8 @@ async function detectShell(timeout = 450) {
 
 // ---------------- 启动 ----------------
 (async function boot() {
+  loadRefreshState();
+  loadMsgScroll();
   bind();
 
   // 并行拉取首屏数据 + 探测桌面端桥接（pywebview api 带短超时）

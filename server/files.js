@@ -127,3 +127,33 @@ export function mimeOf(p) {
 export function isImage(p) {
   return IMAGE_EXT.has(extname(p).toLowerCase());
 }
+
+const WSL_DISTRO = process.env.WSL_DISTRO_NAME || "Ubuntu";
+
+/** POSIX (WSL) 绝对路径 → Windows 可访问路径：/mnt/d/x → D:\x；其余走 \\wsl.localhost\<distro>\x */
+export function toWindowsPath(p) {
+  const abs = String(p ?? "").replace(/\\/g, "/");
+  const m = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(abs);
+  if (m) {
+    const rest = (m[2] || "").replace(/\//g, "\\");
+    return `${m[1].toUpperCase()}:\\${rest}`;
+  }
+  const posix = abs.startsWith("/") ? abs : "/" + abs;
+  return `\\\\wsl.localhost\\${WSL_DISTRO}${posix.replace(/\//g, "\\")}`;
+}
+
+export function toWslPath(p) {
+  return normalizeTargetPath(p);
+}
+
+/** 路径双向信息：{ wsl, win, abs }（abs 为归一化后的 POSIX 绝对路径） */
+export function pathInfo(p) {
+  const raw = String(p ?? "").trim();
+  if (!raw) throw new Error("缺少路径");
+  const wsl = normalizeTargetPath(raw);
+  const abs = wsl.startsWith("/") ? resolve(wsl) : resolve(raw);
+  const win = /^[A-Za-z]:[\\/]/.test(raw) || /^\\\\/.test(raw) ? raw : toWindowsPath(abs);
+  let isDir = false, isFile = false, size = 0;
+  try { const st = statSync(abs); isDir = st.isDirectory(); isFile = st.isFile(); size = st.size; } catch {}
+  return { wsl: abs, win, exists: isDir || isFile, isDir, isFile, size, name: abs.split("/").filter(Boolean).pop() || abs };
+}

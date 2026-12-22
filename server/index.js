@@ -38,7 +38,7 @@ const argOf = (name, fallback) => {
 };
 const PORT = parseInt(argOf("port", process.env.PI_DESK_PORT || String(DEFAULT_PORT)), 10);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-const APP_VERSION = "1.3.0";
+const APP_VERSION = "1.4.0";
 const CONFIG_DIR = process.env.PI_DESK_CONFIG_DIR || join(homedir(), ".config", "pi-desktop");
 const LOG_DIR = join(CONFIG_DIR, "logs");
 const LOG_FILE_NAME = `server-${PORT}.log`;
@@ -957,13 +957,23 @@ app.post("/api/sessions/export", (req, res) => {
   try {
     const abs = safeSessionPath(String(req.body?.path || ""));
     if (!abs || !existsSync(abs)) return res.status(400).json({ error: "会话文件不存在或不在 sessions 目录" });
-    const format = req.body?.format === "jsonl" ? "jsonl" : "md";
+    const format = ["jsonl", "html"].includes(req.body?.format) ? req.body.format : "md";
     const result = exporter.exportSession(abs, { format });
     wb.noteControl("session_export", { path: abs, format }, { ok: true, note: result.path });
     res.json(result);
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
+});
+
+// 导出为 Markdown 字符串（不落盘，供「复制为 Markdown」用）
+app.post("/api/sessions/markdown", (req, res) => {
+  try {
+    const abs = safeSessionPath(String(req.body?.path || ""));
+    if (!abs || !existsSync(abs)) return res.status(400).json({ error: "会话文件不存在或不在 sessions 目录" });
+    const { markdown } = exporter.sessionToMarkdown(abs);
+    res.json({ ok: true, markdown });
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 app.post("/api/sessions/switch", async (req, res) => {
@@ -1897,12 +1907,137 @@ app.put("/api/file", (req, res) => {
 app.post("/api/open-file", (req, res) => {
   try {
     const abs = files.resolveSafe(CWD, String(req.body?.path || ""));
-    const distro = process.env.WSL_DISTRO_NAME || "Ubuntu";
-    const winPath = `\\\\wsl.localhost\\${distro}${abs.replace(/\//g, "\\")}`;
+    const winPath = files.toWindowsPath(abs);
     const child = spawn("explorer.exe", [winPath], { detached: true, stdio: "ignore" });
     child.on("error", () => {});
     child.unref();
-    res.json({ ok: true, path: abs });
+    res.json({ ok: true, path: abs, winPath });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 路径双向信息：Windows 路径 ↔ WSL 路径（工作区/文件菜单复制路径用）
+app.post("/api/path/convert", (req, res) => {
+  try {
+    const info = files.pathInfo(String(req.body?.path || ""));
+    res.json({ ok: true, ...info });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 在资源管理器中显示（文件则选中，目录则打开）
+app.post("/api/open-in-explorer", (req, res) => {
+  try {
+    const raw = String(req.body?.path || "").trim();
+    if (!raw) return res.status(400).json({ error: "缺少路径" });
+    const abs = files.normalizeTargetPath(raw);
+    const st = statSync(abs);
+    const winPath = files.toWindowsPath(abs);
+    const args = st.isDirectory() ? [winPath] : ["/select,", winPath];
+    const child = spawn("explorer.exe", args, { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    res.json({ ok: true, path: abs, winPath });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 用 Windows Terminal 打开 WSL 目录
+app.post("/api/workspace/open-terminal", (req, res) => {
+  try {
+    const raw = String(req.body?.path || "").trim() || CWD;
+    const root = workspace.normalizeRoot(raw, { base: CWD });
+    const distro = process.env.WSL_DISTRO_NAME || "Ubuntu";
+    try {
+      const child = spawn("wt.exe", ["wsl.exe", "-d", distro, "--cd", root], { detached: true, stdio: "ignore" });
+      child.on("error", () => {
+        try {
+          const fb = spawn("cmd.exe", ["/c", "start", "", "wt.exe", "wsl.exe", "-d", distro, "--cd", root], { detached: true, stdio: "ignore" });
+          fb.on("error", () => {});
+          fb.unref();
+        } catch {}
+      });
+      child.unref();
+    } catch {
+      const fb = spawn("cmd.exe", ["/c", "start", "", "wt.exe", "wsl.exe", "-d", distro, "--cd", root], { detached: true, stdio: "ignore" });
+      fb.on("error", () => {});
+      fb.unref();
+    }
+    res.json({ ok: true, path: root });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 右键/拖拽：把外部文件复制进当前工作区（不覆盖，重名自动加 -2）
+app.post("/api/workspace/copy-in", (req, res) => {
+  try {
+    const rawPaths = Array.isArray(req.body?.paths) ? req.body.paths.map(String).filter(Boolean) : [];
+    if (!rawPaths.length) return res.status(400).json({ error: "缺少文件路径" });
+    const destRel = String(req.body?.dest || "");
+    const destDir = workspace.resolveInside(CWD, destRel);
+    let dst;
+    try { dst = statSync(destDir); } catch { return res.status(400).json({ error: "目标目录不存在" }); }
+    if (!dst.isDirectory()) return res.status(400).json({ error: "目标不是目录" });
+    const copied = [];
+    const skipped = [];
+    for (const raw of rawPaths.slice(0, 20)) {
+      try {
+        const abs = files.normalizeTargetPath(raw);
+        const st = statSync(abs);
+        if (!st.isFile()) { skipped.push({ path: abs, error: "不是文件" }); continue; }
+        const baseName = abs.split("/").filter(Boolean).pop() || "file";
+        const dot = baseName.lastIndexOf(".");
+        const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+        const ext = dot > 0 ? baseName.slice(dot) : "";
+        let name = baseName;
+        let target = join(destDir, name);
+        let i = 2;
+        while (existsSync(target)) { name = `${stem}-${i++}${ext}`; target = join(destDir, name); }
+        copyFileSync(abs, target);
+        copied.push({ path: target, rel: relative(CWD, target).replace(/\\/g, "/"), name });
+      } catch (e) {
+        skipped.push({ path: raw, error: e.message });
+      }
+    }
+    workspace.resetCaches();
+    res.json({ ok: true, copied, skipped });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// 拖拽 / 原生选择得到的真实路径 → 附件（图片缩略图；文本读内容；大文件只给路径）
+const ATTACH_TEXT_MAX = 300 * 1024;
+const ATTACH_IMAGE_MAX = 12 * 1024 * 1024;
+app.post("/api/file/attach-path", (req, res) => {
+  try {
+    const raw = String(req.body?.path || "").trim();
+    if (!raw) return res.status(400).json({ error: "缺少路径" });
+    const abs = files.normalizeTargetPath(raw);
+    let st;
+    try { st = statSync(abs); } catch { return res.status(400).json({ error: `路径不存在：${abs}` }); }
+    const name = abs.split("/").filter(Boolean).pop() || abs;
+    const winPath = files.toWindowsPath(abs);
+    if (st.isDirectory()) {
+      return res.json({ ok: false, dir: true, name, wsl: abs, winPath, size: 0 });
+    }
+    if (!st.isFile()) return res.status(400).json({ error: "不是文件或目录" });
+    if (files.isImage(abs) && st.size <= ATTACH_IMAGE_MAX) {
+      const mime = files.mimeOf(abs);
+      const b64 = readFileSync(abs).toString("base64");
+      return res.json({
+        ok: true,
+        att: { name, size: st.size, kind: "image", mime, dataUrl: `data:${mime};base64,${b64}`, path: abs, winPath },
+      });
+    }
+    if (st.size <= ATTACH_TEXT_MAX) {
+      const buf = readFileSync(abs);
+      const binary = buf.subarray(0, 8192).includes(0);
+      if (!binary) {
+        return res.json({
+          ok: true,
+          att: { name, size: st.size, kind: "text", text: buf.toString("utf8"), path: abs, winPath },
+        });
+      }
+    }
+    return res.json({
+      ok: true,
+      att: { name, size: st.size, kind: "binary", path: abs, winPath },
+    });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -1995,9 +2130,9 @@ app.use(express.static(WEB_DIR, {
   },
 }));
 
-/** 只允许操作 ~/.pi/agent/sessions 下的 .jsonl */
+/** 只允许操作 sessions 目录下的 .jsonl（默认 ~/.pi/agent/sessions，可用 PI_SESSIONS_DIR 覆盖） */
 function safeSessionPath(p) {
-  const root = join(homedir(), ".pi", "agent", "sessions");
+  const root = process.env.PI_SESSIONS_DIR || join(homedir(), ".pi", "agent", "sessions");
   if (!p || !p.endsWith(".jsonl")) return "";
   const abs = resolve(p);
   const rel = relative(root, abs);

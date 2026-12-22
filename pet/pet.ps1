@@ -391,23 +391,29 @@ function Update-BubbleDirection {
   }
 }
 
-function Clamp-PetWindow([switch]$UseCursor) {
+function Get-ClampedPetLocation([int]$formX, [int]$formY, $cursorPoint = $null) {
   $scr = $null
-  if ($UseCursor) {
-    $cp = [System.Windows.Forms.Cursor]::Position
-    $scr = [System.Windows.Forms.Screen]::FromPoint($cp)
+  if ($null -ne $cursorPoint) {
+    $scr = [System.Windows.Forms.Screen]::FromPoint($cursorPoint)
   }
   if (-not $scr) { $scr = Get-PetScreen }
   $wa = $scr.WorkingArea
-  $petX = [int]$form.Left
-  $petY = [int]($form.Top + $script:petOffsetY)
+  $petX = $formX
+  $petY = $formY + [int]$script:petOffsetY
   $maxX = $wa.Right - $VIEW_W; $maxY = $wa.Bottom - $PET_H
   if ($maxX -lt $wa.Left) { $maxX = $wa.Left }
   if ($maxY -lt $wa.Top) { $maxY = $wa.Top }
   $nx = [Math]::Min([Math]::Max($petX, $wa.Left), $maxX)
   $ny = [Math]::Min([Math]::Max($petY, $wa.Top), $maxY)
-  if ($nx -ne $petX -or $ny -ne $petY) {
-    $form.Location = New-Object System.Drawing.Point($nx, ($ny - $script:petOffsetY))
+  return @{ x = [int]$nx; y = [int]($ny - [int]$script:petOffsetY) }
+}
+
+function Clamp-PetWindow([switch]$UseCursor) {
+  $cp = $null
+  if ($UseCursor) { $cp = [System.Windows.Forms.Cursor]::Position }
+  $pos = Get-ClampedPetLocation ([int]$form.Left) ([int]$form.Top) $cp
+  if ($pos.x -ne $form.Left -or $pos.y -ne $form.Top) {
+    $form.Location = New-Object System.Drawing.Point($pos.x, $pos.y)
     return $true
   }
   return $false
@@ -1323,7 +1329,8 @@ $screenTimer.add_Tick({
 $screenTimer.Start()
 
 # ---- 交互: 左键拖拽=拎起动画, 单击=按状态分流, 双击=打开工作台, 右键=精简菜单 ----
-$script:dragOn = $false; $script:dragOff = @(0,0)
+$script:dragOn = $false; $script:dragGrabX = 0; $script:dragGrabY = 0
+$script:dragStartX = 0; $script:dragStartY = 0
 $script:clickPending = $false; $script:lastClickAt = $null; $script:clickTimer = $null
 function Show-PetContextMenu($loc) {
   $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -1390,7 +1397,11 @@ $form.add_MouseDown({
     # 新按下 → 取消待发的单击（可能正在双击）
     $script:clickPending = $false
     if ($script:clickTimer) { $script:clickTimer.Stop() }
-    $script:dragOn = $true; $script:dragOff = @($e.X, $e.Y)
+    $cp = [System.Windows.Forms.Cursor]::Position
+    $script:dragGrabX = $cp.X - $form.Left
+    $script:dragGrabY = $cp.Y - $form.Top
+    $script:dragStartX = $cp.X; $script:dragStartY = $cp.Y
+    $script:dragOn = $true
     $script:dragging = $true
     $script:dragDir = "lift"; $script:lastFormLeft = $form.Left
     $script:accent = [System.Drawing.Color]::FromArgb(255, 244, 114, 182)
@@ -1400,10 +1411,16 @@ $form.add_MouseDown({
 $form.add_MouseMove({
   param($s, $e)
   if ($script:dragOn) {
-    $form.Location = New-Object System.Drawing.Point(
-      ($form.Left + $e.X - $script:dragOff[0]),
-      ($form.Top + $e.Y - $script:dragOff[1]))
-    [void](Clamp-PetWindow -UseCursor)
+    # 用屏幕光标坐标算目标位置，先夹取再一次性移动窗体。
+    # 以前是先用相对坐标设 Location 再 Clamp 二次设 Location，贴边时每次
+    # MouseMove 都会连续产生两次 Move/重绘甚至相互反馈，表现为边缘高频闪烁。
+    $cp = [System.Windows.Forms.Cursor]::Position
+    $rawX = $cp.X - $script:dragGrabX
+    $rawY = $cp.Y - $script:dragGrabY
+    $target = Get-ClampedPetLocation $rawX $rawY $cp
+    if ($target.x -ne $form.Left -or $target.y -ne $form.Top) {
+      $form.Location = New-Object System.Drawing.Point($target.x, $target.y)
+    }
     # 拖拽方向识别: 用窗体移动方向(鼠标相对窗口坐标在拖动中不稳定)
     $dx = $form.Left - $script:lastFormLeft
     if ($dx -le -2) { $script:dragDir = "left" }
@@ -1416,7 +1433,8 @@ $form.add_MouseUp({
   if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
     $moved = 0
     if ($script:dragOn) {
-      $moved = [Math]::Abs($e.X - $script:dragOff[0]) + [Math]::Abs($e.Y - $script:dragOff[1])
+      $cp = [System.Windows.Forms.Cursor]::Position
+      $moved = [Math]::Abs($cp.X - $script:dragStartX) + [Math]::Abs($cp.Y - $script:dragStartY)
     }
     $script:dragOn = $false; $script:dragging = $false; $script:dragDir = "lift"
     $script:idx = 0; $script:stateStart = Get-Date

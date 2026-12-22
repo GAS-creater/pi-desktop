@@ -62,9 +62,17 @@
   边框 + 3px `--accent-soft` 外环，不再叠加模糊光晕。
 - **分段控件**：外层 surface-2 圆角 8px，选中项 surface-3 + 1px 轻投影。
 - **卡片**：12px 圆角、`--panel` 底、`--border-soft` 1px；卡片之间 12px 间距。
+- **图片原图查看器**：遮罩 + `--panel` 卡片；宽高随图片尺寸适配视口（小图不拉伸、大图等比缩小，可切原尺寸滚动），头尾 hairline，底部操作按钮用图标化紧凑布局。
 - **菜单 / 弹层**：10px 圆角、`--panel` 底、hairline、`--shadow-pop`；项 6px 圆角。
 - **设置**：左导航 surface-2 侧栏 + 右侧 card 分组；选中项 inset 2px accent 指示条。
-- **侧栏**：surface-1 底 + 右侧 hairline；会话项 7px 圆角、紧凑单行标题 + 11px 元信息。
+- **左边栏（v1.4 重新校准，参考 awesome-design-md 的 Linear / OpenCode / Notion）**：
+  - 宽度不变；`--panel` 底 + 右侧 1px hairline，顶部 header 48px 带底部分隔线。
+  - 搜索与过滤同行：搜索框占剩余宽度，`--panel-2` 底、32px、9px 圆角、嵌入 13px 搜索图标；聚焦时 `--accent-line` 描边 + 3px `--accent-soft` 外环。
+  - 过滤 chips：与搜索同一行右侧，30px 高、10px 字号、8px 圆角、`--panel-2` 底 + hairline；选中用 `--accent-soft` / `--accent-line`；归档按钮无数据时隐藏。
+  - 工作区组头：**12px / 600**（较 v1.3 上调 0.5px），粘性吸顶 + 半透明 `--panel` 底；折叠箭头 9px、数量胶囊 9.5px、`当前` 标签 9.5px；组间留白 6–8px，细 hairline 分隔。
+  - 会话项：9px 圆角、8px/10px 内边距、2px 行间距；标题 12px/500 单行省略，元信息 10px `tabular-nums`；hover `--panel-2` + hairline，active `--panel-3` + 左侧 3px accent 指示条；归档项降到 62% 不透明度。
+  - 状态徽章 / pin / 已归档标记统一高度，使用低饱和语义色；卡片之间不堆阴影。
+  - 滚动条 5–6px、半透明 thumb；「显示更多」用虚线 hairline 按钮；侧栏底部用 hairline 分隔，设置/主题保持紧凑。
 - **聊天**：消息列 max-width 800px；工具卡 / 代码块 / 表格均为 hairline 表面；
   输入框为 surface-1 12px 卡片，聚焦用 accent 外环。
 - **桌宠气泡**（Windows pet.ps1）：严格单行，最多 15 个字符（含省略号）；待审批只显示
