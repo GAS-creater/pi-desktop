@@ -15,6 +15,7 @@ from __future__ import annotations
 import colorsys
 import ctypes
 import json
+import math
 import os
 import secrets
 import shlex
@@ -27,7 +28,35 @@ import time
 import urllib.error
 import urllib.request
 
-APP_VERSION = "1.4.0"
+def _read_app_version():
+    """版本号单一来源：仓库根 VERSION（打包时随资源注入），环境变量可覆盖；不在代码里硬编码版本号。"""
+    bases = [
+        os.environ.get("PI_DESK_VERSION_FILE", ""),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "VERSION"),
+        os.path.join(getattr(sys, "_MEIPASS", ""), "VERSION"),
+    ]
+    for c in bases:
+        try:
+            if c and os.path.exists(c):
+                v = open(c, "r", encoding="utf-8").read().strip()
+                if v:
+                    return v
+        except Exception:
+            continue
+    # 兼容旧包/开发环境：退回 package.json 的 version
+    for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "package.json"),
+              os.path.join(getattr(sys, "_MEIPASS", ""), "package.json")):
+        try:
+            if os.path.exists(p):
+                v = json.load(open(p, "r", encoding="utf-8")).get("version")
+                if v:
+                    return str(v)
+        except Exception:
+            continue
+    return os.environ.get("PI_DESK_VERSION") or "0.0.0"
+
+
+APP_VERSION = _read_app_version()
 
 # 必须在任何窗口创建前声明 DPI 感知，否则 Windows 会按 125% 缩放虚拟化坐标，
 # 导致 pywebview 按 1920x1080 算居中、实际窗口跑出 1536x864 的屏幕外。
@@ -251,11 +280,37 @@ SPLASH_HTML = r"""<!doctype html>
 </html>"""
 
 
+_LOG_ROTATE_CHECKED = [0.0]
+
+
+def _rotate_log_if_needed(force=False):
+    """F-14: app.log 按 2MB×2 轮转。"""
+    try:
+        if not os.path.exists(LOG_FILE):
+            return
+        now = time.time()
+        if not force and now - _LOG_ROTATE_CHECKED[0] < 5.0:
+            return
+        _LOG_ROTATE_CHECKED[0] = now
+        if os.path.getsize(LOG_FILE) < 2 * 1024 * 1024:
+            return
+        old = LOG_FILE + ".1"
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+        except Exception:
+            pass
+        os.replace(LOG_FILE, old)
+    except Exception:
+        pass
+
+
 def log(*args):
     """pythonw 下没有 stdout，所以同时写文件。"""
     line = "[pi-desktop] " + " ".join(str(a) for a in args)
     try:
         os.makedirs(APP_DIR, exist_ok=True)
+        _rotate_log_if_needed()
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(time.strftime("%m-%d %H:%M:%S ") + line + "\n")
     except Exception:
@@ -456,25 +511,29 @@ def _health_detail_version(timeout=1.5) -> str:
 
 
 def stop_stale_backend():
-    """端口通但健康检查超时或版本过旧：校验 cmdline 后清理旧后端，绝不盲杀别的进程。"""
+    """校验 cmdline 后清理旧后端；必须确认端口释放才返回成功（F-06）。"""
     pid = _find_backend_pid()
     if not pid:
         return False, "no_pid"
     cmd = _backend_cmdline(pid)
-    log(f"清理僵死后端 pid={pid}（cmd={cmd[:80]}）")
+    log(f"清理旧/僵死后端 pid={pid}（cmd={cmd[:80]}）")
     _run_wsl_bash(f"kill -TERM {pid} 2>/dev/null", timeout=2.0)
-    time.sleep(2.0)
+    time.sleep(1.5)
     _run_wsl_bash(f"kill -KILL {pid} 2>/dev/null", timeout=2.0)
-    for _ in range(8):
-        if not port_open(0.25):
-            break
-        time.sleep(0.35)
     global _server_proc
     try:
         if _server_proc is not None and _server_proc.poll() is None:
             _server_proc.terminate()
     except Exception:
         pass
+    released = False
+    for _ in range(16):
+        if not port_open(0.25):
+            released = True
+            break
+        time.sleep(0.35)
+    if not released:
+        return False, f"killed {pid} but port {PORT} still open"
     return True, f"killed {pid}"
 
 
@@ -485,9 +544,69 @@ def server_proc_alive() -> bool:
     return _server_proc is not None and _server_proc.poll() is None
 
 
+def classify_backend_health(timeout=1.4):
+    """F-06 探测分类：online_same_version / online_old_version / auth_mismatch / foreign / offline / timeout。"""
+    t0 = time.time()
+    try:
+        status, data = urlopen_json("/api/health", timeout=timeout, headers={})
+        lat = int((time.time() - t0) * 1000)
+        if not (status == 200 and isinstance(data, dict) and data.get("ok") and data.get("app") in (None, "", "pi-desktop")):
+            return "foreign", f"HTTP {status} " + json.dumps(data, ensure_ascii=False)[:120], lat
+        ver = str(data.get("version") or "")
+        is_old = bool(ver and ver != APP_VERSION)
+        # 校验 token：/api/health/detail 需 token；401 说明是别的实例/不同 token（即使版本旧也先报认证，不杀）
+        try:
+            req = urllib.request.Request(URL + "/api/health/detail", headers={"X-Pi-Desk-Token": TOKEN})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                r.read(64)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                return "auth_mismatch", "健康接口要求不同 token", lat
+            if e.code == 404:
+                return "online_old_version", f"v{ver or '?'} 缺少 /api/health/detail", lat
+        except Exception:
+            pass
+        if is_old:
+            return "online_old_version", f"v{ver}", lat
+        return "online_same_version", ver, lat
+    except urllib.error.HTTPError as e:
+        lat = int((time.time() - t0) * 1000)
+        body = ""
+        try:
+            body = e.read(160).decode("utf-8", "replace")
+        except Exception:
+            pass
+        if e.code in (401, 403):
+            # 端口上是 pi-desktop 但 token 不匹配（/api/health 本应公开；旧版可能强制鉴权）
+            return "auth_mismatch", f"HTTP {e.code} {body[:120]}", lat
+        return "foreign", f"HTTP {e.code} {body[:120]}", lat
+    except Exception as e:
+        lat = int((time.time() - t0) * 1000)
+        msg = str(e)
+        is_timeout = isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)) \
+            or "timed out" in msg.lower() or "timeout" in msg.lower()
+        if is_timeout:
+            return "timeout", msg[:160], lat
+        if port_open(0.25):
+            return "foreign", msg[:160], lat
+        return "offline", msg[:160], lat
+
+
+def backend_busy() -> bool:
+    """旧后端里是否正有任务在跑（有的话不静默杀掉）。"""
+    try:
+        status, data = urlopen_json("/api/workbench/brief", timeout=1.2, headers=auth_headers())
+        if status != 200 or not isinstance(data, dict):
+            return False
+        run = data.get("run") or {}
+        return str(run.get("status") or "") in ("running", "waiting", "retrying") or int(data.get("pendingApprovals") or 0) > 0
+    except Exception:
+        return False
+
+
 def start_server() -> bool:
-    """在 Ubuntu 里跑 node server（带 PI_DESK_TOKEN；已有拉起中的进程不重复 spawn）。"""
-    global _server_proc, BACKEND_STAGE
+    """在 Ubuntu 里跑 node server（带 PI_DESK_TOKEN；stdout/stderr 落日志，F-06）。"""
+    global _server_proc, BACKEND_STAGE, _BACKEND_LOGFILE
     if server_proc_alive():
         log("已有拉起中的服务进程，不重复 spawn")
         return True
@@ -499,6 +618,18 @@ def start_server() -> bool:
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startupinfo.wShowWindow = 0  # SW_HIDE
 
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        backend_log = os.path.join(APP_DIR, "backend.log")
+        try:
+            if os.path.exists(backend_log) and os.path.getsize(backend_log) > 2 * 1024 * 1024:
+                os.replace(backend_log, backend_log + ".1")
+        except Exception:
+            pass
+        _BACKEND_LOGFILE = open(backend_log, "ab")
+    except Exception:
+        _BACKEND_LOGFILE = None
+
     last_err = None
     for flags in (CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW):
         try:
@@ -507,11 +638,25 @@ def start_server() -> bool:
                 creationflags=flags,
                 startupinfo=startupinfo,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=_BACKEND_LOGFILE or subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if _BACKEND_LOGFILE else subprocess.DEVNULL,
                 close_fds=True,
             )
             log(f"已拉起 WSL 服务（pid={_server_proc.pid}，flags=0x{flags:x}）")
+
+            def _watch_proc(p):
+                try:
+                    rc = p.wait()
+                    log(f"后端进程退出 code={rc}")
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        if _BACKEND_LOGFILE:
+                            _BACKEND_LOGFILE.close()
+                    except Exception:
+                        pass
+            threading.Thread(target=_watch_proc, args=(_server_proc,), name="backend-proc-watch", daemon=True).start()
             return True
         except OSError as e:
             last_err = e
@@ -519,46 +664,78 @@ def start_server() -> bool:
     return False
 
 
-def ensure_backend(deadline_s: float = 60.0) -> bool:
-    """确保 WSL 里的 node 服务可用；成功置 BACKEND_READY 并返回 True。"""
+def _wait_backend_ready(deadline_s=60.0, want_version=True):
+    deadline = time.time() + deadline_s
+    while time.time() < deadline:
+        cls, detail, lat = classify_backend_health(timeout=1.0)
+        if cls == "online_same_version" or (not want_version and cls == "online_same_version"):
+            record_probe(True, lat, "online", str(detail))
+            BACKEND_DIAG.update({"state": "online", "reason": None})
+            return True, lat, detail
+        time.sleep(0.4)
+    return False, 0, ""
+
+
+def _restart_backend_locked(deadline_s=60.0, reason=""):
+    """在持有 _BACKEND_LOCK 前提下：停旧后端 → 启动 → 健康校验。"""
     global BACKEND_ERROR, BACKEND_STAGE
-    try:
-        ok, rec = probe_and_record(timeout=1.5)
-        if ok:
-            ver = _health_detail_version()
-            if ver != APP_VERSION:
-                log(f"检测到旧后端 v{ver or '未知'}（当前 v{APP_VERSION}），重启后端")
-                stopped, detail = stop_stale_backend()
-                log("旧后端清理:", detail)
-                if not stopped and port_open(0.25):
-                    BACKEND_ERROR = f"端口 {PORT} 上的旧后端无法清理（{detail}）"
-                    log(BACKEND_ERROR)
-                    return False
-                if not start_server():
-                    BACKEND_ERROR = "拉起 WSL 后端失败（检查 WSL / wsl.exe 是否可用）"
-                    log(BACKEND_ERROR)
-                    return False
-                deadline = time.time() + deadline_s
-                while time.time() < deadline:
-                    ok2, _r2, _d2, lat2 = probe_health_once(timeout=1.0)
-                    if ok2 and _health_detail_version() == APP_VERSION:
-                        record_probe(True, lat2, "online", "")
-                        BACKEND_DIAG.update({"state": "online", "reason": None})
-                        log(f"后端已就绪（{time.time() - BOOT_AT:.1f}s）")
-                        BACKEND_ERROR = None
-                        BACKEND_STAGE = "载入界面"
-                        BACKEND_READY.set()
-                        return True
-                    time.sleep(0.4)
-                BACKEND_ERROR = f"本地服务 {int(deadline_s)} 秒内没响应（{URL}）"
+    stopped, detail = stop_stale_backend()
+    if not stopped and port_open(0.25):
+        BACKEND_ERROR = f"端口 {PORT} 上的旧后端无法清理（{detail}）"
+        log(BACKEND_ERROR)
+        return False
+    if not start_server():
+        BACKEND_ERROR = "拉起 WSL 后端失败（检查 WSL / wsl.exe 是否可用）"
+        log(BACKEND_ERROR)
+        return False
+    ok, lat, _det = _wait_backend_ready(deadline_s)
+    if ok:
+        log(f"后端已就绪（{time.time() - BOOT_AT:.1f}s）{('：' + reason) if reason else ''}")
+        BACKEND_ERROR = None
+        BACKEND_STAGE = "载入界面"
+        BACKEND_READY.set()
+        return True
+    BACKEND_ERROR = f"本地服务 {int(deadline_s)} 秒内没响应（{URL}）"
+    log(BACKEND_ERROR)
+    return False
+
+
+def ensure_backend(deadline_s: float = 60.0) -> bool:
+    """确保 WSL 里的 node 服务可用（保守自愈，F-06）。"""
+    global BACKEND_ERROR, BACKEND_STAGE
+    with _BACKEND_LOCK:
+        try:
+            cls, detail, lat = classify_backend_health(timeout=1.5)
+            if cls == "online_same_version":
+                record_probe(True, lat, "online", str(detail))
+                BACKEND_DIAG.update({"state": "online", "reason": None})
+                log("后端已在运行，直接复用")
+                BACKEND_ERROR = None
+                BACKEND_READY.set()
+                return True
+            if cls == "foreign":
+                BACKEND_ERROR = f"端口 {PORT} 被其他程序占用（{detail}）"
+                BACKEND_DIAG.update({"state": "foreign", "reason": "foreign_response"})
                 log(BACKEND_ERROR)
                 return False
-            log("后端已在运行，直接复用")
-            BACKEND_ERROR = None
-            BACKEND_READY.set()
-            return True
-        reason = rec.get("reason")
-        if reason == "tcp_refused":
+            if cls == "auth_mismatch":
+                BACKEND_ERROR = f"端口 {PORT} 上的后端 token 不一致（{detail}），不自动杀健康后端；请清理旧进程或重启后端"
+                BACKEND_DIAG.update({"state": "auth_mismatch", "reason": "auth_mismatch"})
+                log(BACKEND_ERROR)
+                return False
+            if cls == "online_old_version":
+                if backend_busy():
+                    BACKEND_ERROR = f"检测到旧后端 {detail} 正在执行任务，不自动重启（任务结束后再重试）"
+                    log(BACKEND_ERROR)
+                    return False
+                log(f"检测到旧后端（{detail}），空闲：重启后端")
+                BACKEND_STAGE = "重启旧版后端"
+                return _restart_backend_locked(deadline_s, "old_version")
+            if cls == "timeout":
+                BACKEND_STAGE = "清理僵死后端"
+                log("端口通但健康检查超时，按 pid 文件校验后清理僵死后端")
+                return _restart_backend_locked(deadline_s, "timeout")
+            # offline
             BACKEND_STAGE = "检查 WSL 状态"
             wsl = classify_wsl()
             if wsl["state"] == "unavailable":
@@ -570,39 +747,29 @@ def ensure_backend(deadline_s: float = 60.0) -> bool:
                 log(BACKEND_ERROR)
                 return False
             log(f"端口 {PORT} 未监听（WSL={wsl['state']}），尝试拉起")
-        elif reason == "http_timeout":
-            BACKEND_STAGE = "清理僵死后端"
-            log("端口通但健康检查超时，按 pid 文件校验后清理僵死后端")
-            stopped, detail = stop_stale_backend()
-            log("僵死后端清理:", detail)
-            BACKEND_STAGE = "正在启动 WSL 后端"
-        elif reason == "foreign_response":
-            BACKEND_ERROR = f"端口 {PORT} 被其他程序占用（{rec.get('detail')}）"
+            if not start_server():
+                BACKEND_ERROR = "拉起 WSL 后端失败（检查 WSL / wsl.exe 是否可用）"
+                log(BACKEND_ERROR)
+                return False
+            deadline = time.time() + deadline_s
+            while time.time() < deadline:
+                cls2, det2, lat2 = classify_backend_health(timeout=1.0)
+                if cls2 == "online_same_version":
+                    record_probe(True, lat2, "online", str(det2))
+                    BACKEND_DIAG.update({"state": "online", "reason": None})
+                    log(f"后端已就绪（{time.time() - BOOT_AT:.1f}s）")
+                    BACKEND_ERROR = None
+                    BACKEND_STAGE = "载入界面"
+                    BACKEND_READY.set()
+                    return True
+                time.sleep(0.4)
+            BACKEND_ERROR = f"本地服务 {int(deadline_s)} 秒内没响应（{URL}）"
             log(BACKEND_ERROR)
             return False
-        if not start_server():
-            BACKEND_ERROR = "拉起 WSL 后端失败（检查 WSL / wsl.exe 是否可用）"
+        except Exception as e:
+            BACKEND_ERROR = f"启动检查异常: {e}"
             log(BACKEND_ERROR)
             return False
-        deadline = time.time() + deadline_s
-        while time.time() < deadline:
-            ok2, reason2, detail2, lat2 = probe_health_once(timeout=1.0)
-            if ok2:
-                record_probe(True, lat2, "online", detail2)
-                BACKEND_DIAG.update({"state": "online", "reason": None})
-                log(f"后端已就绪（{time.time() - BOOT_AT:.1f}s）")
-                BACKEND_ERROR = None
-                BACKEND_STAGE = "载入界面"
-                BACKEND_READY.set()
-                return True
-            time.sleep(0.4)
-        BACKEND_ERROR = f"本地服务 {int(deadline_s)} 秒内没响应（{URL}）"
-        log(BACKEND_ERROR)
-        return False
-    except Exception as e:
-        BACKEND_ERROR = f"后端启动异常：{e}"
-        log(BACKEND_ERROR)
-        return False
 
 
 def set_splash(win, text, hint=""):
@@ -688,7 +855,7 @@ RECOVERED_JS = r"""
 
 
 def start_watchdog(win):
-    """窗口加载后持续探活：维护探测历史 + 分级自愈（WSL 诊断 / 僵死清理 / 退避）。"""
+    """F-06 保守自愈 watchdog：只自动处理离线 / 同版本异常，认证/旧版忙/占用只报告不杀。"""
     def loop():
         fails = 0
         warned = False
@@ -700,8 +867,10 @@ def start_watchdog(win):
         while True:
             time.sleep(probe_interval)
             probe_interval = 4.0
-            ok, rec = probe_and_record(timeout=1.2)
-            if ok:
+            cls, detail, lat = classify_backend_health(timeout=1.2)
+            if cls == "online_same_version":
+                record_probe(True, lat, "online", str(detail))
+                BACKEND_DIAG.update({"state": "online", "reason": None})
                 fails = 0
                 backoff_idx = 0
                 notified_down = False
@@ -713,12 +882,19 @@ def start_watchdog(win):
                     try: _tray_balloon("pi desktop", "本地服务已恢复", "info", ("workbench", None))
                     except Exception: pass
                 continue
+            reason_map = {
+                "foreign": "foreign_response", "auth_mismatch": "auth_mismatch",
+                "online_old_version": "old_version", "timeout": "http_timeout", "offline": "tcp_refused",
+            }
+            reason = reason_map.get(cls, cls)
+            record_probe(False, lat, reason, str(detail))
+            BACKEND_DIAG.update({"state": cls, "reason": reason})
             fails += 1
             if fails < 2:
                 continue
             if not warned:
                 warned = True
-                log(f"检测到本地服务断开（{rec.get('reason')}），开始自动重连")
+                log(f"检测到本地服务异常（{cls}:{detail}），进入自愈检查")
                 try: win.evaluate_js(RECONNECT_JS)
                 except Exception: pass
             if not notified_down:
@@ -726,71 +902,63 @@ def start_watchdog(win):
                 try:
                     _tray_balloon("pi desktop", "与本地服务断开，正在自动重试…", "warning", ("workbench", None))
                 except Exception: pass
-            reason = rec.get("reason")
             try:
-                if reason == "foreign_response":
-                    BACKEND_ERROR = f"端口 {PORT} 被其他程序占用（{rec.get('detail')}）"
+                if cls == "foreign":
+                    BACKEND_ERROR = f"端口 {PORT} 被其他程序占用（{detail}）"
                     BACKEND_STAGE = "端口被占用"
                     log(BACKEND_ERROR)
-                elif reason == "tcp_refused":
+                elif cls == "auth_mismatch":
+                    BACKEND_ERROR = f"后端 token 不一致（{detail}），不自动杀健康后端"
+                    BACKEND_STAGE = "认证不一致"
+                    log(BACKEND_ERROR)
+                elif cls == "online_old_version":
+                    if backend_busy():
+                        BACKEND_ERROR = f"旧后端 {detail} 正在执行任务，不自动重启"
+                        log(BACKEND_ERROR)
+                    else:
+                        if _BACKEND_LOCK.acquire(timeout=20.0):
+                            try:
+                                cls2, det2, _l2 = classify_backend_health(timeout=1.2)
+                                if cls2 == "online_old_version" and not backend_busy():
+                                    BACKEND_STAGE = "重启旧版后端"
+                                    _restart_backend_locked(20.0, "old_version_watchdog")
+                            finally:
+                                _BACKEND_LOCK.release()
+                elif cls == "offline":
                     BACKEND_STAGE = "检查 WSL 状态"
                     wsl = classify_wsl()
                     if wsl["state"] == "unavailable":
-                        BACKEND_DIAG["reason"] = "wsl_unavailable"
                         BACKEND_ERROR = f"WSL 不可用（{wsl['detail']}）"
                         log(BACKEND_ERROR)
                     elif wsl["state"] == "starting":
-                        BACKEND_DIAG["reason"] = "wsl_starting"
                         BACKEND_ERROR = f"WSL 发行版启动中（{wsl.get('detail')}）"
                         log(BACKEND_ERROR)
                     else:
-                        BACKEND_DIAG["reason"] = "tcp_refused"
-                        log(f"端口 {PORT} 未监听，重新拉起（WSL={wsl['state']}）")
-                        start_server()
-                        deadline = time.time() + 20
-                        while time.time() < deadline:
-                            ok3, r3, d3, l3 = probe_health_once(timeout=1.0)
-                            if ok3:
-                                record_probe(True, l3, "online", d3)
-                                BACKEND_DIAG.update({"state": "online", "reason": None})
-                                break
-                            time.sleep(0.5)
-                        if healthy(timeout=1.0):
-                            log("本地服务重连成功")
-                            warned = False
-                            fails = 0
-                            backoff_idx = 0
-                            notified_down = False
-                            BACKEND_ERROR = None
-                            try: win.evaluate_js(RECOVERED_JS)
-                            except Exception: pass
-                            continue
-                elif reason == "http_timeout":
-                    BACKEND_STAGE = "清理僵死后端"
-                    stopped, detail = stop_stale_backend()
-                    log("僵死后端清理:", detail)
-                    if stopped:
-                        start_server()
-                        deadline = time.time() + 20
-                        while time.time() < deadline:
-                            ok4, r4, d4, l4 = probe_health_once(timeout=1.0)
-                            if ok4:
-                                record_probe(True, l4, "online", d4)
-                                BACKEND_DIAG.update({"state": "online", "reason": None})
-                                break
-                            time.sleep(0.5)
-                    if healthy(timeout=1.0):
-                        log("本地服务重连成功")
-                        warned = False
-                        fails = 0
-                        backoff_idx = 0
-                        notified_down = False
-                        BACKEND_ERROR = None
-                        try: win.evaluate_js(RECOVERED_JS)
-                        except Exception: pass
-                        continue
-                    BACKEND_ERROR = f"端口 {PORT} 健康检查超时（{detail}）"
-                if healthy(timeout=1.0):
+                        if _BACKEND_LOCK.acquire(timeout=20.0):
+                            try:
+                                cls2, det2, _l2 = classify_backend_health(timeout=1.2)
+                                if cls2 == "offline":
+                                    log(f"端口 {PORT} 未监听，重新拉起（WSL={wsl['state']}）")
+                                    if start_server():
+                                        _wait_backend_ready(20.0)
+                            finally:
+                                _BACKEND_LOCK.release()
+                elif cls == "timeout":
+                    if _BACKEND_LOCK.acquire(timeout=20.0):
+                        try:
+                            cls2, det2, _l2 = classify_backend_health(timeout=1.2)
+                            if cls2 == "timeout":
+                                BACKEND_STAGE = "清理僵死后端"
+                                _restart_backend_locked(20.0, "timeout_watchdog")
+                            elif cls2 == "online_old_version" and not backend_busy():
+                                _restart_backend_locked(20.0, "old_version_watchdog")
+                        finally:
+                            _BACKEND_LOCK.release()
+                cls3, det3, lat3 = classify_backend_health(timeout=1.0)
+                if cls3 == "online_same_version":
+                    record_probe(True, lat3, "online", str(det3))
+                    BACKEND_DIAG.update({"state": "online", "reason": None})
+                    log("本地服务重连成功")
                     warned = False
                     fails = 0
                     backoff_idx = 0
@@ -823,16 +991,72 @@ class RECT(ctypes.Structure):
     ]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+def _monitor_list():
+    """F-09: EnumDisplayMonitors + 每显示器 DPI（GetDpiForMonitor），返回物理工作区 + scale。"""
+    out = []
+    try:
+        user32 = ctypes.windll.user32
+        try:
+            shcore = ctypes.windll.shcore
+            shcore.GetDpiForMonitor.restype = ctypes.c_long
+            shcore.GetDpiForMonitor.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+        except Exception:
+            shcore = None
+        MONITORENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(RECT), ctypes.c_void_p)
+
+        def _cb(hmon, hdc, lprect, lparam):
+            try:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    scale = 1.0
+                    if shcore is not None:
+                        dx = ctypes.c_uint()
+                        dy = ctypes.c_uint()
+                        try:
+                            if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value > 0:
+                                scale = max(1.0, dx.value / 96.0)
+                        except Exception:
+                            pass
+                    out.append({
+                        "left": int(mi.rcMonitor.left), "top": int(mi.rcMonitor.top),
+                        "right": int(mi.rcMonitor.right), "bottom": int(mi.rcMonitor.bottom),
+                        "work": (int(mi.rcWork.left), int(mi.rcWork.top), int(mi.rcWork.right), int(mi.rcWork.bottom)),
+                        "scale": scale,
+                        "primary": bool(int(mi.dwFlags) & 1),
+                    })
+            except Exception:
+                pass
+            return 1
+
+        user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+    except Exception as e:
+        log("枚举显示器失败:", e)
+    return out
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
 def work_area():
-    """主屏工作区（扣掉任务栏）**逻辑像素** + DPI 缩放。
-
-    pywebview 把 create_window 的 width/height/x/y 当逻辑像素，内部再乘 scale
-    转物理像素（winforms.py: self.Size = initial_width * scale）。所以居中必须
-    按逻辑工作区算，否则 125% 缩放下窗口会跑出屏幕。
-
-    原来走 pythonnet/System.Windows.Forms，光 clr.AddReference 就要几百毫秒；
-    这里直接用 ctypes 的 SPI_GETWORKAREA。
-    """
+    """主屏工作区（逻辑像素）+ DPI 缩放（兼容旧接口）。"""
+    mons = _monitor_list()
+    if mons:
+        m = next((x for x in mons if x.get("primary")), mons[0])
+        w = m["work"][2] - m["work"][0]
+        h = m["work"][3] - m["work"][1]
+        sc = m.get("scale") or screen_scale()
+        return max(200, int(w / sc)), max(200, int(h / sc)), sc
     scale = screen_scale()
     try:
         r = RECT()
@@ -845,31 +1069,110 @@ def work_area():
 
 
 def load_geom():
+    """读取窗口几何；坏 JSON / 非法数值一律回退默认（F-09）。"""
     try:
+        if not os.path.exists(GEOM_FILE):
+            return DEFAULT_W, DEFAULT_H, None, None
         with open(GEOM_FILE, "r", encoding="utf-8") as f:
             g = json.load(f)
-        w = int(g.get("width", DEFAULT_W))
-        h = int(g.get("height", DEFAULT_H))
-        x, y = g.get("x"), g.get("y")
-        # 窗口最小化时记下来的是畸形尺寸（比如 159x27 @ -25600），别拿它当初始窗口
+        if not isinstance(g, dict):
+            return DEFAULT_W, DEFAULT_H, None, None
+        wv, hv = g.get("width"), g.get("height")
+        if not _num(wv) or not _num(hv):
+            log(f"window.json 尺寸非法 {wv!r}x{hv!r}，回退默认尺寸")
+            return DEFAULT_W, DEFAULT_H, None, None
+        w, h = int(wv), int(hv)
         if w < MIN_W or h < MIN_H:
             log(f"窗口记录异常 {w}x{h}，回退默认尺寸")
             return DEFAULT_W, DEFAULT_H, None, None
+        xv, yv = g.get("x"), g.get("y")
+        x = int(xv) if _num(xv) else None
+        y = int(yv) if _num(yv) else None
         return w, h, x, y
-    except Exception:
+    except Exception as e:
+        log("window.json 读取失败，使用默认窗口:", e)
         return DEFAULT_W, DEFAULT_H, None, None
+
+
+def resolve_window_geom(w, h, x, y):
+    """多显示器 / 混合 DPI 下校验并夹取窗口位置（完全不可见则移到最近显示器居中）。"""
+    mons = _monitor_list()
+    if not mons:
+        aw, ah, sc = work_area()
+        if x is None or y is None or x < -40 or y < -20 or x + w > aw + 20 or y + h > ah + 20:
+            w = min(w, aw - 40)
+            h = min(h, ah - 40)
+            x = max(0, (aw - w) // 2)
+            y = max(0, (ah - h) // 2 - 8)
+        return w, h, max(-2000, x), max(-2000, y), sc
+
+    # 每个显示器换算成逻辑坐标（按其自身 DPI）
+    logical = []
+    for m in mons:
+        sc = m.get("scale") or 1.0
+        l, t, r, b = m["work"]
+        logical.append({
+            "l": int(l / sc), "t": int(t / sc), "r": int(r / sc), "b": int(b / sc),
+            "scale": sc, "primary": m.get("primary"),
+        })
+
+    def center_in(m):
+        ww = min(w, max(MIN_W, m["r"] - m["l"] - 40))
+        hh = min(h, max(MIN_H, m["b"] - m["t"] - 40))
+        cx = m["l"] + (m["r"] - m["l"] - ww) // 2
+        cy = m["t"] + (m["b"] - m["t"] - hh) // 2 - 8
+        return ww, hh, cx, cy
+
+    if x is None or y is None:
+        target = next((m for m in logical if m.get("primary")), logical[0])
+        ww, hh, cx, cy = center_in(target)
+        return ww, hh, max(0, cx), max(0, cy), target["scale"]
+
+    rx, ry = x, y
+    # 与各显示器工作区求交：选交集最大的
+    best = None
+    best_area = 0
+    for m in logical:
+        ix1, iy1 = max(rx, m["l"]), max(ry, m["t"])
+        ix2, iy2 = min(rx + w, m["r"]), min(ry + h, m["b"])
+        area = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if area > best_area:
+            best_area = area
+            best = m
+    if best and best_area > 0:
+        # 部分可见：夹取到该显示器工作区内
+        sc = best["scale"]
+        mw, mh = best["r"] - best["l"], best["b"] - best["t"]
+        w = min(w, max(MIN_W, mw))
+        h = min(h, max(MIN_H, mh))
+        x = min(max(rx, best["l"]), max(best["l"], best["r"] - w))
+        y = min(max(ry, best["t"]), max(best["t"], best["b"] - h))
+        return w, h, x, y, sc
+    # 完全不可见：移到最近显示器居中
+    cx0, cy0 = rx + w // 2, ry + h // 2
+    def dist(m):
+        mx, my = (m["l"] + m["r"]) // 2, (m["t"] + m["b"]) // 2
+        return (mx - cx0) ** 2 + (my - cy0) ** 2
+    target = min(logical, key=dist)
+    ww, hh, cx, cy = center_in(target)
+    return ww, hh, cx, cy, target["scale"]
 
 
 def save_geom(win):
     try:
         w, h = int(win.width), int(win.height)
-        # 最小化 / 隐藏状态下的尺寸不可用，别覆盖掉上一次的好记录
         if w < MIN_W or h < MIN_H:
             log(f"跳过保存异常窗口尺寸 {w}x{h}")
             return
+        xv, yv = win.x, win.y
+        if not (_num(xv) and _num(yv)):
+            log(f"跳过保存异常窗口位置 {xv!r},{yv!r}")
+            return
         os.makedirs(APP_DIR, exist_ok=True)
-        with open(GEOM_FILE, "w", encoding="utf-8") as f:
-            json.dump({"width": w, "height": h, "x": win.x, "y": win.y}, f)
+        tmp = GEOM_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"width": w, "height": h, "x": int(xv), "y": int(yv)}, f)
+        os.replace(tmp, GEOM_FILE)
     except Exception as e:
         log("保存窗口位置失败:", e)
 
@@ -1136,13 +1439,62 @@ def stop_pet(reason: str) -> bool:
 
 
 def single_instance() -> bool:
-    """命名互斥量：双击多次只开一个窗口。"""
+    """命名互斥量：双击多次只开一个窗口（F-03：第二实例发唤回信号后退出）。"""
     try:
         name = os.environ.get("PI_DESK_MUTEX", "Local\\pi-desktop-single")
         ctypes.windll.kernel32.CreateMutexW(None, False, name)
         return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
     except Exception:
         return True
+
+
+def create_wake_event():
+    """创建命名事件（用于第二实例唤回已有窗口，不用隐藏消息窗口）。"""
+    try:
+        k = ctypes.windll.kernel32
+        k.CreateEventW.restype = ctypes.c_void_p
+        k.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+        h = k.CreateEventW(None, False, False, _WAKE_EVENT_NAME)
+        return h if h else None
+    except Exception as e:
+        log("创建唤回事件失败:", e)
+        return None
+
+
+def start_wake_waiter(handle):
+    if not handle:
+        return
+    def _wait():
+        try:
+            k = ctypes.windll.kernel32
+            k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k.WaitForSingleObject.restype = ctypes.c_uint32
+            while True:
+                rc = k.WaitForSingleObject(handle, 0xFFFFFFFF)
+                if rc not in (0,):
+                    break
+                log("收到第二实例唤回信号")
+                _focus_main(None)
+        except Exception as e:
+            log("唤回监听异常:", e)
+    threading.Thread(target=_wait, name="wake-waiter", daemon=True).start()
+
+
+def signal_existing_instance():
+    try:
+        k = ctypes.windll.kernel32
+        k.OpenEventW.restype = ctypes.c_void_p
+        k.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        k.SetEvent.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k.OpenEventW(0x0002, False, _WAKE_EVENT_NAME)
+        if h:
+            k.SetEvent(h)
+            k.CloseHandle(h)
+            return True
+    except Exception as e:
+        log("发送唤回信号失败:", e)
+    return False
 
 
 # ================= Windows 托盘 + 原生通知 =================
@@ -1254,6 +1606,9 @@ _TRAY = {
 _QUITTING = False
 _TRAY_STOP = threading.Event()
 _TRAY_STARTED = False
+_WAKE_EVENT_NAME = f"Local\\pi-desktop-wake-{int(os.environ.get('PI_DESK_PORT', '8900'))}"
+_BACKEND_LOCK = threading.Lock()
+_BACKEND_LOGFILE = None
 
 
 def _win32_api():
@@ -1641,7 +1996,7 @@ def _tray_poll_loop() -> None:
     last_run = None
     last_ui_action = 0
     last_boot_id = None
-    while not _TRAY_STOP.wait(0.4):
+    while not _TRAY_STOP.wait(3.0 if _TRAY.get("hidden_to_tray") else 0.4):
         brief = _fetch_brief()
         if not brief:
             continue
@@ -2261,31 +2616,22 @@ class ShellApi:
     def restart_backend(self):
         """重启壳拉起的后端：优先 pid 文件，过期时按监听端口找回真后端并校验 cmdline。"""
         global BACKEND_ERROR, BACKEND_STAGE
-        pid = _find_backend_pid()
-        stopped = False
-        if pid:
-            _run_wsl_bash(f"kill -TERM {pid} 2>/dev/null", timeout=2.0)
-            time.sleep(1.5)
-            _run_wsl_bash(f"kill -KILL {pid} 2>/dev/null", timeout=2.0)
-            for _ in range(8):
-                if not port_open(0.25):
-                    break
-                time.sleep(0.35)
-            stopped = True
-        try:
-            if _server_proc is not None and _server_proc.poll() is None:
-                _server_proc.terminate()
-        except Exception:
-            pass
-        time.sleep(0.5)
+        with _BACKEND_LOCK:
+            return self._restart_backend_locked_api()
+
+    def _restart_backend_locked_api(self):
+        stopped, detail = stop_stale_backend()
+        if detail != "no_pid" and not stopped and port_open(0.25):
+            return {"ok": False, "stopped": False, "started": False, "error": f"端口 {PORT} 未释放（{detail}）"}
+        time.sleep(0.3)
         BACKEND_ERROR = None
         BACKEND_STAGE = "正在重启后端"
         started = start_server()
         ok = False
-        deadline = time.time() + 12
+        deadline = time.time() + 15
         while started and time.time() < deadline:
-            ok2, _r, _d, lat = probe_health_once(timeout=1.0)
-            if ok2:
+            cls, _det, lat = classify_backend_health(timeout=1.0)
+            if cls == "online_same_version":
                 record_probe(True, lat, "online", "")
                 BACKEND_DIAG.update({"state": "online", "reason": None})
                 ok = True
@@ -2331,26 +2677,31 @@ _SHELL_API = None
 def main():
     global _SHELL_API
     if not single_instance():
-        log("已经有一个实例在跑，退出")
+        log("已经有一个实例在跑，发送唤回信号后退出")
+        signal_existing_instance()
         return
+    wake_handle = create_wake_event()
+    start_wake_waiter(wake_handle)
 
-    log(f"启动（pid={os.getpid()}）")
+    log(f"启动（pid={os.getpid()}，version={APP_VERSION}）")
     write_shell_pid()
 
     # 先拉后端，和 webview/WebView2 初始化并行；窗口不再等它
     threading.Thread(target=ensure_backend, name="backend-boot", daemon=True).start()
 
     w, h, x, y = load_geom()
-    aw, ah, scale = work_area()
-    # 记下的几何可能来自换分辨率之前，越界就重新居中（全按逻辑像素）
-    if x is None or y is None or x < -40 or y < -20 or x + w > aw + 20 or y + h > ah + 20:
-        w = min(w, aw - 40)
-        h = min(h, ah - 40)
-        x = max(0, (aw - w) // 2)
-        y = max(0, (ah - h) // 2 - 8)
-    log(f"窗口 {w}x{h} @ ({x},{y})，逻辑工作区 {aw}x{ah}，DPI 缩放 {scale}")
+    w, h, x, y, scale = resolve_window_geom(w, h, x, y)
+    log(f"窗口 {w}x{h} @ ({x},{y})，显示器={len(_monitor_list())}，DPI 缩放 {scale}")
 
-    import webview  # 延迟 import：让上面的 wsl.exe 先跑起来
+    try:
+        import webview  # 延迟 import：让上面的 wsl.exe 先跑起来
+    except Exception as e:
+        log("加载 webview 模块失败:", e)
+        try:
+            ctypes.windll.user32.MessageBoxW(None, f"缺少 WebView 运行环境，无法启动 pi desktop。\n{os.path.join(APP_DIR, 'app.log')}", "pi desktop 启动失败", 0x10)
+        except Exception:
+            pass
+        return
 
     _SHELL_API = ShellApi()
     win = webview.create_window(
@@ -2411,6 +2762,12 @@ def main():
             private_mode=False,
             storage_path=os.path.join(APP_DIR, "webview"),
         )
+    except Exception as e:
+        log("启动 WebView 失败（可能缺少 WebView2 运行时）:", e)
+        try:
+            ctypes.windll.user32.MessageBoxW(None, f"WebView2 运行时缺失或启动失败。\n{os.path.join(APP_DIR, 'app.log')}", "pi desktop 启动失败", 0x10)
+        except Exception:
+            pass
     finally:
         # 兜底：closing 没走到（比如窗口被直接销毁）也照样收桌宠
         stop_tray()

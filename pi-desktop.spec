@@ -15,7 +15,7 @@ a = Analysis(
     ['desktop\\app.py'],
     pathex=[],
     binaries=[],
-    datas=[(WEBVIEW_LIB, 'webview\\lib')],
+    datas=[(WEBVIEW_LIB, 'webview\\lib'), (os.path.join(SPECPATH, 'VERSION'), '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

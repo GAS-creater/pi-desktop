@@ -384,12 +384,12 @@ export class WorkbenchState extends EventEmitter {
     } catch {}
   }
 
-  _scheduleSave() {
+  _scheduleSave(delay = 400) {
     if (this._saveTimer) return;
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
       this.saveState();
-    }, 180);
+    }, delay);
     this._saveTimer.unref?.();
   }
 
@@ -434,11 +434,10 @@ export class WorkbenchState extends EventEmitter {
   _recordTransient(kind, data) {
     const ts = Date.now();
     const ev = { seq: this.state.seq, ts, kind, data, transient: true };
-    // transient 不写文件、不推进 seq，只更新内存与通知
+    // transient 不写文件、不推进 seq、不落盘（F-05：流式输出只更新内存 + 合并推送）
     this.events.push(ev);
     if (this.events.length > MAX_EVENTS_MEM) this.events.splice(0, this.events.length - MAX_EVENTS_MEM);
     this._apply(ev, { replay: false });
-    this._scheduleSave();
     this._emitChange(ev);
   }
 

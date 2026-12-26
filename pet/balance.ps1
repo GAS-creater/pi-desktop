@@ -95,7 +95,19 @@ function Format-BalNumber($v, [double]$scale = 1.0) {
   $d = 0.0
   if (-not [double]::TryParse("$v", [ref]$d)) { return "$v" }
   $d = $d * $scale
-  return $d.ToString("0.##", [System.Globalization.CultureInfo]::InvariantCulture)
+  # 统一两位小数：xx.xx元
+  return $d.ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# 单位后缀：CNY/RMB -> 元；其它按原样（不把单位放到数字前面）
+function Format-BalUnitSuffix([string]$code, [string]$fallback = "元") {
+  $c = "$code".Trim()
+  if (-not $c) { return $fallback }
+  $u = $c.ToUpper()
+  if ($u -eq "CNY" -or $u -eq "RMB" -or $c -eq "元") { return "元" }
+  if ($u -eq "USD" -or $c -eq "美元") { return "美元" }
+  if ($u -eq "EUR" -or $c -eq "欧元") { return "欧元" }
+  return $c
 }
 
 function Format-BalanceError($p, $err) {
@@ -120,9 +132,9 @@ function Format-BalanceResult($p, [string]$raw) {
     foreach ($bi in @($j.balance_infos)) { if ("$($bi.currency)".ToUpper() -eq "CNY") { $info = $bi; break } }
     if (-not $info) { $info = @($j.balance_infos)[0] }
     if (-not $info) { return "$($p.name) 响应里没有余额" }
-    $sym = ConvertTo-CurSymbol "$($info.currency)"
-    # v1.3.1: 只回一行「模型名 + 余额数值」
-    return "$($p.name) $sym$($info.total_balance)"
+    # 统一格式：模型名 + 两位小数 + 单位（如 DeepSeek 25.00元）
+    $unit = Format-BalUnitSuffix "$($info.currency)" "元"
+    return "$($p.name) $(Format-BalNumber $info.total_balance 1.0)$unit"
   }
   # type=json: 按配置路径取值, 没配就自动猜
   $val = $null
@@ -135,10 +147,11 @@ function Format-BalanceResult($p, [string]$raw) {
     if ($guess) { $val = $guess.value }
   }
   if ($null -eq $val) { return "$($p.name) 没找到余额字段" }
-  $cur = ""
-  if ($p.currencyPath) { $cur = ConvertTo-CurSymbol "$(Get-JsonPathValue $j $p.currencyPath)" }
-  if (-not $cur -and $p.unit) { $cur = "$($p.unit) " }
-  $line1 = "$($p.name) $($p.label) $cur$(Format-BalNumber $val $p.scale)"
+  # 统一格式：模型名 + 两位小数 + 单位（如 Kimi 25.00元）；不再夹带 label/单位前缀
+  $unitCode = ""
+  if ($p.currencyPath) { $unitCode = "$(Get-JsonPathValue $j $p.currencyPath)" }
+  $unit = Format-BalUnitSuffix $unitCode $(if ($p.unit) { "$($p.unit)" } else { "元" })
+  $line1 = "$($p.name) $(Format-BalNumber $val $p.scale)$unit"
   $line2 = ""
   if ($p.extraPath) { $line2 = "$(Get-JsonPathValue $j $p.extraPath)" }
   if ($line2) { return "$line1`n$line2" }
@@ -206,6 +219,13 @@ function Initialize-Balance {
     }
     $script:balProviders += $p
     Write-BalLog "供应商就绪: $name ($type) -> $url"
+  }
+  # 跟随 pi 当前模型（F: 单击桌宠查询 pi 正在使用的模型余额）：只查自动同步的第一个供应商
+  if ($cfg.followPi -eq $true -and $script:balProviders.Count -gt 1) {
+    $keep = $script:balProviders[0]
+    foreach ($drop in @($script:balProviders | Select-Object -Skip 1)) { try { $drop.client.Dispose() } catch {} }
+    $script:balProviders = @($keep)
+    Write-BalLog "followPi=true -> 仅查询当前 pi 模型: $($keep.name)"
   }
   if ($script:balProviders.Count -gt 0) { $script:balStatus = "ok"; return $true }
   $script:balStatus = "noconfig"

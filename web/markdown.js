@@ -20,6 +20,7 @@ const NAMED_ENTITIES = {
   deg: "\u00b0", plusmn: "\u00b1", micro: "\u00b5", middot: "\u00b7",
   bull: "\u2022", laquo: "\u00ab", raquo: "\u00bb",
   larr: "\u2190", rarr: "\u2192", uarr: "\u2191", darr: "\u2193", harr: "\u2194",
+  colon: ":", tab: "\t", newline: "\n", lpar: "(", rpar: ")",
   check: "\u2713", alpha: "\u03b1", beta: "\u03b2", gamma: "\u03b3",
   delta: "\u03b4", pi: "\u03c0", sigma: "\u03c3", omega: "\u03c9", mu: "\u03bc",
 };
@@ -37,6 +38,44 @@ function decodeEntity(m, code) {
 }
 
 const decodeEntities = (s) => s.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi, decodeEntity);
+
+/**
+ * URL 白名单（F-01）：trim + 去控制字符/实体变体后，只允许
+ *   link  : http(s) / mailto / #锚点 / 站内相对路径
+ *   image : http(s) / data:image / 站内相对路径
+ * 其余一律返回 null，由调用方降级为纯文本。
+ */
+export function safeUrl(raw, kind = "link") {
+  let s = String(raw ?? "").trim();
+  if (!s) return null;
+  // 去控制字符（含制表/换行/零宽）
+  s = s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\ufeff]/g, "");
+  if (!s) return null;
+  // 反复解码实体，避免 java&#115;cript: / javascript&colon; 之类绕过
+  let probe = s;
+  for (let i = 0; i < 4; i++) {
+    const next = decodeEntities(probe);
+    if (next === probe) break;
+    probe = next;
+  }
+  probe = probe.replace(/[\u0000-\u0020\u007f-\u009f]/g, "").toLowerCase();
+  if (!probe) return null;
+  // 协议相对地址（//evil、\\evil）一律拒绝
+  if (probe.startsWith("//") || probe.startsWith("\\\\")) return null;
+  if (probe.startsWith("#")) return kind === "link" ? s : null;
+  const m = /^([a-z][a-z0-9+.-]*):/.exec(probe);
+  if (m) {
+    const scheme = m[1];
+    if (scheme === "http" || scheme === "https") return s;
+    if (kind === "link" && scheme === "mailto") return s;
+    if (kind === "image" && scheme === "data") {
+      return /^data:image\/(png|jpe?g|gif|webp|bmp|svg\+xml);/i.test(probe) ? s : null;
+    }
+    return null;
+  }
+  // 相对路径（站内）
+  return s;
+}
 
 // 允许的简单行内 HTML 标签（不保留属性，避免注入）
 const SAFE_INLINE_TAG = /<\/?(sup|sub|br|kbd|mark|u|s|del|ins|small|strong|em|b|i)\s*\/?>/gi;
@@ -77,7 +116,10 @@ function inline(text, ctx) {
 
   // 图片 ![alt](src "title")
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g, (_m, alt, src, title) => {
-    const resolved = ctx.resolveImage ? ctx.resolveImage(src) : src;
+    // 抓到的 src 已在转义后的字符串里：解码一次 → 白名单校验 → 只 esc 一次
+    const clear = safeUrl(decodeEntities(src), "image");
+    if (!clear) return alt || "";
+    const resolved = ctx.resolveImage ? ctx.resolveImage(clear) : clear;
     const href = esc(resolved);
     const t = title ? ` title="${title}"` : "";
     return `<img src="${href}" alt="${alt}"${t} loading="lazy">`;
@@ -85,8 +127,11 @@ function inline(text, ctx) {
 
   // 链接 [text](href "title")
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g, (_m, label, href, title) => {
-    const ext = /^https?:\/\//i.test(href);
-    const resolved = ctx.resolveLink ? ctx.resolveLink(href) : href;
+    const clear = safeUrl(decodeEntities(href), "link");
+    if (!clear) return label; // 不安全协议：降级为纯文本
+    const ext = /^https?:\/\//i.test(clear);
+    const resolved = ctx.resolveLink ? ctx.resolveLink(clear) : clear;
+    if (!resolved) return label;
     const attrs = ext ? ' target="_blank" rel="noreferrer"' : "";
     const t = title ? ` title="${title}"` : "";
     return `<a href="${esc(resolved)}"${attrs}${t}>${label}</a>`;

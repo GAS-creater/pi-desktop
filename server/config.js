@@ -19,6 +19,7 @@ export const DEFAULTS = {
     density: "normal",         // compact | normal | relaxed
     font: "sans",              // sans（默认） | mono（Consolas / Courier New）
     showThinking: true,
+    collapseThinking: false,
     showTools: true,
     // 头像 / 背景图已改为「主题」统一定义（settings.themes），
     // 这里不再提供单独入口；旧配置里的字段仍留在磁盘上但不再读取。
@@ -31,6 +32,7 @@ export const DEFAULTS = {
     provider: "",
     id: "",
     thinking: "",
+    lastByProvider: {},     // provider -> 上次使用的模型 id（N-02 品牌切换恢复）
   },
   ui: {
     sidebarWidth: 268,

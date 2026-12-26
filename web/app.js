@@ -1,5 +1,5 @@
 /* pi-desktop 前端 v0.3 —— 无构建、无框架 */
-import { md, esc } from "./markdown.js";
+import { md, esc, safeUrl } from "./markdown.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -70,6 +70,8 @@ const S = {
   models: [],
   model: null,
   thinking: null,
+  providers: [],
+  brands: [],
   msgsEl: $("messages"),
   sessions: [],
   activePath: null,
@@ -542,6 +544,15 @@ function ensureNotificationPermission() {
   } catch {}
 }
 
+function thinkingOpenByDefault() {
+  return S.settings?.chat?.collapseThinking !== true;
+}
+
+function applyThinkingCollapse() {
+  const open = thinkingOpenByDefault();
+  document.querySelectorAll("details.thinking").forEach((d) => { d.open = open; });
+}
+
 function showSystemNotification({ key, title, body, tag, onClick }) {
   if (isPetDndActive()) return;
   if (key) {
@@ -549,20 +560,24 @@ function showSystemNotification({ key, title, body, tag, onClick }) {
     S.notifiedKeys.add(key);
   }
   const focused = !document.hidden && document.hasFocus?.();
+  const desktopShell = !!(S.shell?.desktop && S.shell.api);
   if (!focused) {
     const att = /等待确认|等待你的输入|待确认|待审批/.test(title) ? "● 待确认"
       : /完成/.test(title) ? "✓ 已完成"
       : /失败|中断/.test(title) ? "! 任务异常" : "";
     if (att) { setAttentionTitle(att); flashTaskbar(); }
-    try {
-      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-        const n = new Notification(title, { body: body || "", tag: tag || key || undefined, icon: "/icon-64.png" });
-        n.onclick = () => { try { window.focus(); } catch {} try { n.close(); } catch {} onClick?.(); };
-        return;
-      }
-    } catch {}
+    // F-11: 桌面端原生通知统一由壳发出（单通道）；前端只发页内 toast，不再双通道重复
+    if (!desktopShell) {
+      try {
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          const n = new Notification(title, { body: body || "", tag: tag || key || undefined, icon: "/icon-64.png" });
+          n.onclick = () => { try { window.focus(); } catch {} try { n.close(); } catch {} onClick?.(); };
+          return;
+        }
+      } catch {}
+    }
   }
-  // 窗口在前台/系统通知不可用时：页内 toast 兜底（不自动跳会话/弹窗）
+  // 窗口在前台/桌面壳接管原生通知时：页内 toast（不自动跳会话/弹窗）
   toast(body ? `${title}：${body}` : title);
 }
 
@@ -801,7 +816,7 @@ function contentBlocks(m, results) {
       textBuf += b.text || "";
     } else if (b.type === "thinking" && showThinking) {
       flush();
-      html += `<details class="thinking"><summary>思考过程</summary><div class="th-text">${esc(b.thinking || b.text || "")}</div></details>`;
+      html += `<details class="thinking"${thinkingOpenByDefault() ? " open" : ""}><summary>思考过程</summary><div class="th-text">${esc(b.thinking || b.text || "")}</div></details>`;
     } else if (b.type === "toolCall" && showTools) {
       flush();
       const r = results?.get(b.id);
@@ -1386,7 +1401,7 @@ function onEvent(ev) {
       else if (a.type === "thinking_start") {
         // 每段思考单独一个盒子（对应设计图的 思考内容1 / 思考内容2）
         const d = el("details", "thinking");
-        d.open = true;
+        d.open = thinkingOpenByDefault();
         d.appendChild(el("summary", null, "思考过程"));
         t.thinkEl = el("div", "th-text");
         d.appendChild(t.thinkEl);
@@ -1396,7 +1411,7 @@ function onEvent(ev) {
       } else if (a.type === "thinking_delta") {
         if (!t.thinking) {
           const d = el("details", "thinking");
-          d.open = true;
+          d.open = thinkingOpenByDefault();
           d.appendChild(el("summary", null, "思考过程"));
           t.thinkEl = el("div", "th-text");
           d.appendChild(t.thinkEl);
@@ -1753,6 +1768,12 @@ async function handleApprovalCenterClick(e) {
 
 // ---------------- 附件 ----------------
 const MAX_TEXT = 300 * 1024;
+// F-10: 前后端统一的附件预算
+const ATTACH_LIMITS = { files: 12, images: 8, bytes: 24 * 1024 * 1024 };
+
+function attachmentsBytes(list = S.attachments) {
+  return list.reduce((n, a) => n + (Number(a.size) || 0), 0);
+}
 
 function readAttachment(file) {
   return new Promise((resolve) => {
@@ -1813,13 +1834,32 @@ function renderAttachments() {
 }
 
 async function addFiles(fileList) {
-  const files = [...fileList].slice(0, 8);
+  const files = [...(fileList || [])];
+  if (!files.length) return 0;
+  let added = 0;
+  let blocked = "";
   for (const f of files) {
+    if (S.attachments.length >= ATTACH_LIMITS.files) {
+      blocked = `附件最多 ${ATTACH_LIMITS.files} 个`;
+      break;
+    }
+    const isImg = /^image\//.test(f.type || "");
+    if (isImg && S.attachments.filter((a) => a.kind === "image").length >= ATTACH_LIMITS.images) {
+      blocked = `图片最多 ${ATTACH_LIMITS.images} 张`;
+      break;
+    }
+    if (attachmentsBytes() + (Number(f.size) || 0) > ATTACH_LIMITS.bytes) {
+      blocked = `附件总大小超过 ${Math.round(ATTACH_LIMITS.bytes / 1024 / 1024)}MB 上限`;
+      break;
+    }
     const a = await readAttachment(f);
     a.id = Math.random().toString(36).slice(2);
     S.attachments.push(a);
+    added++;
   }
   renderAttachments();
+  if (blocked) toast(`${blocked}（已添加 ${added} 个）`, true);
+  return added;
 }
 
 // ---------------- v1.4 路径附件 / 拖拽 / 系统集成 ----------------
@@ -1858,13 +1898,19 @@ async function addPathsAsAttachments(paths, { silent = false } = {}) {
     return p?.pywebviewFullPath || p?.path || p?.name || "";
   }).filter(Boolean);
   const res = { added: 0, dirs: [], errors: [] };
-  for (const p of list.slice(0, 12)) {
-    if (S.attachments.length >= 12) { res.errors.push("附件最多 12 个"); break; }
+  for (const p of list.slice(0, ATTACH_LIMITS.files)) {
+    if (S.attachments.length >= ATTACH_LIMITS.files) { res.errors.push(`附件最多 ${ATTACH_LIMITS.files} 个`); break; }
     try {
       const r = await api("/api/file/attach-path", { method: "POST", body: { path: p } });
       if (r.dir) { res.dirs.push(r); continue; }
       if (r.ok && r.att) {
         if (r.att.path && S.attachments.some((x) => x.path === r.att.path && x.name === r.att.name)) continue;
+        if (r.att.kind === "image" && S.attachments.filter((a) => a.kind === "image").length >= ATTACH_LIMITS.images) {
+          res.errors.push(`图片最多 ${ATTACH_LIMITS.images} 张`); break;
+        }
+        if (attachmentsBytes() + (Number(r.att.size) || 0) > ATTACH_LIMITS.bytes) {
+          res.errors.push(`附件总大小超过 ${Math.round(ATTACH_LIMITS.bytes / 1024 / 1024)}MB 上限`); break;
+        }
         S.attachments.push(attachmentFromServer(r.att));
         res.added++;
       }
@@ -1963,9 +2009,23 @@ function buildOutgoing(text) {
 }
 
 // ---------------- 发送 ----------------
+/** F-02: 失败回滚 —— 恢复输入、附件、草稿 */
+function restoreComposer({ rawValue, files, key, prevDraft }) {
+  const input = $("input");
+  if (input) { input.value = rawValue; autoGrow(); }
+  S.attachments = [...files];
+  renderAttachments();
+  if (String(rawValue || "").trim()) S.drafts.set(key, rawValue);
+  else if (prevDraft != null) S.drafts.set(key, prevDraft);
+  else S.drafts.delete(key);
+  updateSendBtn();
+  refreshBusyUi();
+}
+
 async function send() {
   const input = $("input");
-  const text = input.value.trim();
+  const rawValue = input.value;
+  const text = rawValue.trim();
   if (!text && !S.attachments.length) return;
 
   // 切换还没落定就发，会发到上一个会话里去
@@ -1973,25 +2033,30 @@ async function send() {
     try { await S.switchPromise; } catch {}
   }
 
-  if (S.streaming) {
-    const sentFiles = [...S.attachments];
-    const out = buildOutgoing(text);
+  const key = draftKey();
+  const prevDraft = S.drafts.get(key);
+  const sentFiles = [...S.attachments];
+  const out = buildOutgoing(text);
+  const clearComposer = () => {
     input.value = ""; autoGrow();
-    S.drafts.delete(draftKey());
+    S.drafts.delete(key);
     S.attachments = []; renderAttachments();
+  };
+
+  if (S.streaming) {
+    clearComposer();
     try {
       const r = await api("/api/steer", { method: "POST", body: { message: out.message, images: out.images } });
       if (r?.disposition === "handled") toast("已由扩展处理");
       else { addPendingSteer(text, sentFiles); toast("已插话，pi 做完当前动作后接手"); }
-    } catch (e) { toast(e.message, true); }
+    } catch (e) {
+      restoreComposer({ rawValue, files: sentFiles, key, prevDraft });
+      toast(e.message, true);
+    }
     return;
   }
 
-  const sentFiles = [...S.attachments];
-  const out = buildOutgoing(text);
-  input.value = ""; autoGrow();
-  S.drafts.delete(draftKey());
-  S.attachments = []; renderAttachments();
+  clearComposer();
 
   const root = buildUserMessageEl({ text, files: sentFiles });
   // 打标记：pi 回放的 message_start(user) 只认领这条，不再重复插入
@@ -2005,7 +2070,7 @@ async function send() {
   S.currentTurn = null;
   updateSendBtn();
   refreshBusyUi();
-  startTurn();
+  const optimisticTurn = startTurn();
 
   try {
     await api("/api/prompt", { method: "POST", body: { message: out.message, images: out.images } });
@@ -2018,10 +2083,14 @@ async function send() {
         .catch(() => {});
     }
   } catch (e) {
+    // 失败回滚：移除乐观气泡和空 assistant 回合，恢复输入 / 附件 / 草稿
+    try { finishTurn(optimisticTurn); } catch {}
+    try { optimisticTurn?.root?.remove(); } catch {}
+    try { root.remove(); } catch {}
+    if (S.currentTurn === optimisticTurn) S.currentTurn = null;
+    S.streaming = false;
+    restoreComposer({ rawValue, files: sentFiles, key, prevDraft });
     toast(e.message, true);
-    S.streaming = false; S.currentTurn = null;
-    updateSendBtn();
-    refreshBusyUi();
   }
 }
 
@@ -4256,6 +4325,7 @@ function enhanceMdPreview(container, d) {
     const a = e.target.closest?.("a[href]");
     if (!a) return;
     const href = a.getAttribute("href") || "";
+    if (!safeUrl(href, "link")) { e.preventDefault(); return; }
     if (/^(https?:|mailto:)/i.test(href)) return;
     if (href.startsWith("#")) {
       e.preventDefault();
@@ -4425,8 +4495,7 @@ function renderFpFile({ keepScroll = true, scrollToLine = false } = {}) {
   const wrap = wrapEnabledFor(d.path || d.name);
 
   if (editing) {
-    const lines = String(d.text ?? "").split("\n").length;
-    if (lines > 6000) body.appendChild(el("div", "fp-notice", `共 ${lines} 行；预览只显示前 6000 行，编辑为完整内容`));
+    const initLines = String(d.text ?? "").split("\n").length;
     const wrapBox = el("div", "fp-edit " + (wrap ? "wrap" : "nowrap"));
     const gutter = el("div", "fp-edit-gutter");
     const ta = document.createElement("textarea");
@@ -4434,19 +4503,34 @@ function renderFpFile({ keepScroll = true, scrollToLine = false } = {}) {
     ta.spellcheck = false;
     ta.setAttribute("aria-label", d.name || "编辑文件");
     ta.value = prevEditValue != null ? prevEditValue : (d.text ?? "");
-    const maxGutter = 6000;
-    const paintGutter = () => {
+    // F-12: 仅行数变化时重建行号栏；不做 6000 行硬截断，超过阈值时提示降级
+    const GUTTER_LIMIT = 20000;
+    let gutterCount = -1;
+    let gutterWarned = false;
+    let countTimer = 0;
+    const paintGutter = (force = false) => {
       const count = ta.value.split("\n").length;
-      const shown = Math.min(count, maxGutter);
-      const frag = document.createDocumentFragment();
-      for (let i = 1; i <= shown; i++) frag.appendChild(el("div", "fp-edit-ln", String(i)));
-      gutter.innerHTML = "";
-      gutter.appendChild(frag);
+      if (!force && count === gutterCount) { gutter.scrollTop = ta.scrollTop; return; }
+      gutterCount = count;
+      if (count > GUTTER_LIMIT) {
+        gutter.innerHTML = "";
+        const note = el("div", "fp-edit-ln fp-edit-ln-note", `${GUTTER_LIMIT}+`);
+        note.title = `共 ${count} 行：行号栏在超过 ${GUTTER_LIMIT} 行时降级显示`;
+        gutter.appendChild(note);
+        if (!gutterWarned) { gutterWarned = true; toast(`文件共 ${count} 行，行号栏已降级显示`, false); }
+      } else {
+        const frag = document.createDocumentFragment();
+        for (let i = 1; i <= count; i++) frag.appendChild(el("div", "fp-edit-ln", String(i)));
+        gutter.innerHTML = "";
+        gutter.appendChild(frag);
+      }
       gutter.scrollTop = ta.scrollTop;
     };
     ta.addEventListener("input", () => {
       S.fpFile.dirty = ta.value !== S.fpFile.savedText;
-      paintGutter();
+      // 行数变化才重建；输入防抖避免每次按键全量 split 大文件
+      if (countTimer) clearTimeout(countTimer);
+      countTimer = setTimeout(() => { countTimer = 0; paintGutter(false); }, 40);
       updateTitleDirty();
       syncSaveButton();
     });
@@ -4466,7 +4550,7 @@ function renderFpFile({ keepScroll = true, scrollToLine = false } = {}) {
     wrapBox.appendChild(ta);
     body.appendChild(wrapBox);
     S.fpEditor = { ta, gutter, paintGutter };
-    paintGutter();
+    paintGutter(true);
     const targetScroll = keepScroll ? (S.fpFile.scrollTop || prevEditScroll) : 0;
     ta.scrollTop = targetScroll;
     gutter.scrollTop = targetScroll;
@@ -5445,23 +5529,14 @@ function buildBalanceProvider(p, idx) {
 }
 
 function renderBalanceForm() {
-  const box = $("balForm");
-  if (!box) return;
-  const data = S.balance || { providers: [] };
-  if ($("balPath")) $("balPath").textContent = data.path || "";
-  box.innerHTML = "";
-  const list = data.providers || [];
-  if (!list.length) box.innerHTML = '<div class="bal-empty">还没有配置余额供应商。</div>';
-  list.forEach((p, i) => box.appendChild(buildBalanceProvider(p, i)));
-  if ($("balHint")) {
-    $("balHint").textContent = list.length
-      ? "密钥只显示掩码；留空表示不修改已保存的密钥。保存后点桌宠立即生效。"
-      : "支持 DeepSeek 与任意返回 JSON 的余额接口。";
-  }
+  const data = S.balance || {};
+  if ($("balFollowPi")) $("balFollowPi").checked = data.followPi !== false;
 }
 
 function collectBalanceProviders() {
-  const rows = [...$("balForm").querySelectorAll(".bal-provider")];
+  const box = $("balForm");
+  if (!box) return [];
+  const rows = [...box.querySelectorAll(".bal-provider")];
   return rows.map((row) => {
     const val = (f) => row.querySelector(`[data-f="${f}"]`)?.value ?? "";
     const rawIdx = row.dataset.srcIdx;
@@ -5732,36 +5807,152 @@ function applySnapshot(s) {
     if ($("thinkingSelect2")) $("thinkingSelect2").value = S.thinking;
   }
   if (s.state?.model) S.model = s.state.model;
+  if (s.modelSettings && S.settings) {
+    const prev = S.settings.model || {};
+    S.settings.model = {
+      ...prev,
+      ...s.modelSettings,
+      lastByProvider: { ...(prev.lastByProvider || {}), ...(s.modelSettings.lastByProvider || {}) },
+    };
+  }
+  if (s.version) applyAppVersion(s.version);
 
   if (s.models) {
     const models = Array.isArray(s.models) ? s.models : (s.models.models || []);
-    if (models.length) {
-      S.models = models;
-      const cur = S.model;
-      const sel = $("modelSelect2");
-      if (sel) {
-        sel.innerHTML = "";
-        for (const m of models) {
-          const o = el("option", null, m.name || m.id);
-          o.value = `${m.provider}::${m.id}`;
-          o.title = `${m.provider}/${m.id}`;
-          sel.appendChild(o);
-        }
-        if (cur) sel.value = `${cur.provider}::${cur.id}`;
-      }
-    }
+    if (models.length) S.models = models;
+    // 兼容旧后端（返回空 models 时不要清掉已有列表）
+    if (models.length || Array.isArray(s.models?.models)) S.models = models;
   }
+  renderSettingsModelSelect();
   renderModelPicker();
   updateContinueBar();
 }
 
-// ---------------- 模型 / 思考：合并成一个选择器 ----------------
+// ---------------- 模型 / 思考：品牌分层（N-02） ----------------
 const THINK_LEVELS = ["off", "low", "medium", "high", "max"];
+
+const FALLBACK_BRANDS = [
+  [/^moonshotai(-cn)?$|^kimi-coding$/i, "Kimi", "Kimi"],
+  [/^minimax(-cn)?$/i, "MiniMax", "MiniMax"],
+  [/^zai(-coding-cn)?$/i, "ZAI", "智谱 ZAI"],
+  [/^qwen/i, "Qwen", "通义千问 Qwen"],
+  [/^deepseek/i, "DeepSeek", "DeepSeek"],
+  [/^openai/i, "OpenAI", "OpenAI"],
+  [/^anthropic/i, "Anthropic", "Anthropic"],
+  [/^gemini/i, "Gemini", "Gemini"],
+  [/^xai/i, "xAI", "xAI"],
+  [/^groq/i, "Groq", "Groq"],
+  [/^openrouter/i, "OpenRouter", "OpenRouter"],
+];
+
+function providerInfoOf(id) {
+  return (S.providers || []).find((p) => p.id === id) || null;
+}
+
+/** provider id → 品牌 id（与 server/model-presets.js 保持一致；未知回退 provider id） */
+function brandOf(provider) {
+  const pid = String(provider || "").trim();
+  if (!pid) return "";
+  const info = providerInfoOf(pid);
+  if (info && info.brand) return info.brand;
+  for (const [re, b] of FALLBACK_BRANDS) if (re.test(pid)) return b;
+  return pid;
+}
+
+/** 品牌/供应商显示名：不暴露 moonshotai-cn 这类内部 id */
+function brandLabelFor(x) {
+  const v = String(x || "").trim();
+  if (!v) return "";
+  const byId = providerInfoOf(v);
+  if (byId && byId.brandLabel) return byId.brandLabel;
+  const byBrand = (S.providers || []).find((p) => p.brand === v && p.brandLabel);
+  if (byBrand) return byBrand.brandLabel;
+  for (const [re, b, label] of FALLBACK_BRANDS) if (re.test(v) || b === v) return label;
+  return v;
+}
+
+function configuredBrands() {
+  const map = new Map();
+  for (const m of S.models || []) {
+    const b = brandOf(m.provider);
+    if (!b) continue;
+    if (!map.has(b)) map.set(b, []);
+    const arr = map.get(b);
+    if (!arr.some((x) => x.provider === m.provider && x.id === m.id)) arr.push(m);
+  }
+  return map;
+}
 
 function currentModelObj() {
   const cur = S.model;
   if (!cur) return S.models[0] || null;
-  return S.models.find((m) => m.provider === cur.provider && m.id === cur.id) || cur;
+  return (S.models || []).find((m) => m.provider === cur.provider && m.id === cur.id) || cur;
+}
+
+/** 设置 → 模型：只列已配置 Key 且有可用模型的品牌 */
+function renderSettingsModelSelect() {
+  const sel = $("modelSelect2");
+  if (!sel) return;
+  const map = configuredBrands();
+  const curProvider = S.model?.provider || "";
+  const curBrand = curProvider ? brandOf(curProvider) : "";
+  sel.innerHTML = "";
+  for (const brand of map.keys()) {
+    const o = el("option", null, brandLabelFor(brand));
+    o.value = brand;
+    sel.appendChild(o);
+  }
+  if (curProvider && !map.has(curBrand)) {
+    // 边界：当前 provider 失去认证/不在列表 → 兜底提示，不卡界面
+    const o = el("option", null, `${brandLabelFor(curProvider)}（当前 · 未配置 Key）`);
+    o.value = "__current__";
+    sel.appendChild(o);
+    sel.value = "__current__";
+  } else if (curBrand && map.has(curBrand)) {
+    sel.value = curBrand;
+  }
+  if ($("modelAddKey")) $("modelAddKey").hidden = !(curProvider && !map.has(curBrand));
+}
+
+function pickModelForBrand(brand, preferProvider = "") {
+  const list = (configuredBrands().get(brand) || []).slice();
+  if (!list.length) return null;
+  if (preferProvider) {
+    const inProv = list.find((m) => m.provider === preferProvider);
+    if (inProv) {
+      const last = S.settings?.model?.lastByProvider || {};
+      return list.find((m) => m.provider === preferProvider && m.id === last[preferProvider]) || inProv;
+    }
+  }
+  const last = S.settings?.model?.lastByProvider || {};
+  for (const m of list) if (last[m.provider] === m.id) return m;
+  if (S.model?.provider && brandOf(S.model.provider) === brand) {
+    const hit = list.find((m) => m.provider === S.model.provider && m.id === S.model.id);
+    if (hit) return hit;
+  }
+  return list[0];
+}
+
+async function switchBrand(brand) {
+  if (brand === "__current__") return;
+  const m = pickModelForBrand(brand);
+  if (!m) return;
+  await changeModel(`${m.provider}::${m.id}`);
+}
+
+/** 聊天区模型选择器：只列当前品牌下的版本（去重同品牌多区域 provider，优先当前 provider） */
+function brandedChatModels() {
+  const cur = currentModelObj();
+  const curProvider = cur?.provider || S.model?.provider || "";
+  const brand = curProvider ? brandOf(curProvider) : "";
+  const map = configuredBrands();
+  const list = brand && map.has(brand) ? map.get(brand) : (S.models || []);
+  const seen = new Map();
+  for (const m of list) {
+    const prev = seen.get(m.id);
+    if (!prev || m.provider === curProvider) seen.set(m.id, m);
+  }
+  return { brand, list: [...seen.values()] };
 }
 
 function renderModelPicker() {
@@ -5776,21 +5967,22 @@ function renderModelPicker() {
     label.innerHTML = `<span class="mp-name-part">${esc(name)}</span><span class="mp-think-part"> · 思考 ${esc(th)}</span>`;
   }
   const btn = $("modelPickerBtn");
-  if (btn) btn.title = `切换模型 / 思考强度（当前：${name}${cur?.provider ? " · " + cur.provider : ""} · 思考 ${th}）`;
+  if (btn) btn.title = `切换模型 / 思考强度（${name} · 思考 ${th}）`;
 
   const list = $("mpModelList");
   if (list) {
     list.innerHTML = "";
-    if (!S.models.length) list.appendChild(el("div", "mp-empty", "还没有可用模型"));
-    for (const m of S.models) {
+    const { brand: curBrand, list: items } = brandedChatModels();
+    if (!items.length) list.appendChild(el("div", "mp-empty", "还没有可用模型"));
+    for (const m of items) {
       const on = !!cur && m.provider === cur.provider && m.id === cur.id;
       const b = el("button", "mp-item" + (on ? " on" : ""));
       b.type = "button";
       b.setAttribute("role", "option");
       b.setAttribute("aria-selected", on ? "true" : "false");
-      b.title = `${m.provider}/${m.id}`;
+      b.title = `${brandLabelFor(m.provider)} · ${m.name || m.id}`;
       const nm = el("span", "mp-name", m.name || m.id);
-      const sub = el("span", "mp-sub", m.provider || "");
+      const sub = el("span", "mp-sub", brandLabelFor(m.provider) || "");
       const ck = el("span", "ico ico-check");
       ck.setAttribute("aria-hidden", "true");
       b.append(nm, sub, ck);
@@ -5850,10 +6042,17 @@ async function changeModel(val) {
   try {
     await api("/api/model", { method: "POST", body: { provider, modelId } });
     S.model = { provider, id: modelId };
-    if ($("modelSelect2")) $("modelSelect2").value = val;
+    // 记住每个 provider 上次使用的版本（切品牌时恢复）
+    if (S.settings) {
+      S.settings.model = S.settings.model || {};
+      S.settings.model.provider = provider;
+      S.settings.model.id = modelId;
+      S.settings.model.lastByProvider = { ...(S.settings.model.lastByProvider || {}), [provider]: modelId };
+    }
+    renderSettingsModelSelect();
     renderModelPicker();
     closeModelPicker();
-    toast(`已切到 ${modelId}`);
+    toast(`已切到 ${brandLabelFor(provider)} · ${modelId}`);
   } catch (err) { toast(err.message, true); }
 }
 
@@ -5861,6 +6060,7 @@ async function changeThinking(level, { keepOpen = false } = {}) {
   try {
     await api("/api/thinking", { method: "POST", body: { level } });
     S.thinking = level;
+    if (S.settings) { S.settings.model = S.settings.model || {}; S.settings.model.thinking = level; }
     if ($("thinkingSelect2")) $("thinkingSelect2").value = level;
     renderModelPicker();
     if (!keepOpen) closeModelPicker();
@@ -6544,9 +6744,182 @@ async function loadSettingsIntoUi() {
   const bubble = st.chat.bubble || "gray";
   for (const x of document.querySelectorAll(".bubble-swatch")) x.classList.toggle("active", x.dataset.v === bubble);
   $("showThinking").checked = st.chat.showThinking !== false;
+  if ($("collapseThinking")) $("collapseThinking").checked = st.chat.collapseThinking === true;
   $("showTools").checked = st.chat.showTools !== false;
   $("petAutoStart").checked = !!st.pet.autoStart;
   renderThemeSelect();
+  renderSettingsModelSelect();
+}
+
+// ---------------- 应用版本号（单一来源：后端 /api/health + snapshot） ----------------
+function applyAppVersion(v) {
+  if (!v) return;
+  const sv = document.querySelector(".settings-ver");
+  if (sv) sv.textContent = `v${v}`;
+  const av = document.querySelector(".about-ver");
+  if (av) av.textContent = `pi-desktop v${v}`;
+}
+
+// ---------------- N-01 供应商管理 ----------------
+function renderProviderOptions() {
+  const sel = $("provSelect");
+  if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = "";
+  for (const p of S.providers || []) {
+    if (p.hasKey) continue; // 已配置的只留在下方列表，避免重复添加
+    const o = el("option", null, p.label || p.id);
+    o.value = p.id;
+    sel.appendChild(o);
+  }
+  // 已配置的也允许覆盖 key：放到 optgroup 里
+  const configured = (S.providers || []).filter((p) => p.hasKey);
+  if (configured.length) {
+    const og = document.createElement("optgroup");
+    og.label = "已配置";
+    for (const p of configured) {
+      const o = el("option", null, `${p.label || p.id} · ${p.apiKeyMasked || "已配置"}`);
+      o.value = p.id;
+      og.appendChild(o);
+    }
+    sel.appendChild(og);
+  }
+  const custom = el("option", null, "自定义 / OpenAI 兼容");
+  custom.value = "__custom__";
+  sel.appendChild(custom);
+  if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  syncProviderCustomRows();
+}
+
+function syncProviderCustomRows() {
+  const custom = $("provSelect")?.value === "__custom__";
+  for (const id of ["provCustomIdRow", "provCustomBaseRow", "provCustomModelsRow"]) {
+    const row = $(id);
+    if (row) row.hidden = !custom;
+  }
+}
+
+function renderProviderList() {
+  const box = $("provList");
+  if (!box) return;
+  box.innerHTML = "";
+  const configured = (S.providers || []).filter((p) => p.hasKey);
+  if (!configured.length) { box.innerHTML = ""; return; }
+  for (const p of configured) {
+    const row = el("div", "res-item prov-item");
+    row.appendChild(el("span", "rname", p.label || p.id));
+    row.appendChild(el("span", "rdesc", `${brandLabelFor(p.id)} · ${p.id} · ${p.apiKeyMasked || "已配置"}`));
+    const btn = el("button", "btn ghost", "清除 Key");
+    btn.type = "button";
+    btn.onclick = () => deleteProviderKey(p.id, p.label || p.id);
+    row.appendChild(btn);
+    box.appendChild(row);
+  }
+}
+
+async function loadProviders() {
+  try {
+    const r = await api("/api/models/providers");
+    S.providers = r.providers || [];
+    S.brands = r.brands || [];
+  } catch {}
+  renderProviderOptions();
+  renderProviderList();
+  renderSettingsModelSelect();
+  renderModelPicker();
+}
+
+async function restartPiAndRefreshModels() {
+  try { await api("/api/pi/restart", { method: "POST", body: {} }); } catch (e) { toast("重启 pi 失败：" + e.message, true); }
+  for (let i = 0; i < 12; i++) {
+    await refreshSnapshot().catch(() => {});
+    if (i >= 1) break;
+    await new Promise((res) => setTimeout(res, 400));
+  }
+  await loadProviders();
+}
+
+async function testProviderConnection() {
+  const sel = $("provSelect")?.value || "";
+  const apiKey = $("provKey")?.value.trim() || "";
+  const msg = $("provMsg");
+  if (!sel) return;
+  if (!apiKey) { if (msg) msg.textContent = "请先填写 API Key"; return; }
+  const body = { provider: sel === "__custom__" ? ($("provCustomId")?.value.trim() || "custom") : sel, apiKey };
+  if (sel === "__custom__") body.baseUrl = $("provCustomBase")?.value.trim() || "";
+  if (msg) msg.textContent = "正在测试连接…";
+  try {
+    const r = await api("/api/models/providers/test", { method: "POST", body });
+    if (r.ok) {
+      if (msg) msg.textContent = "连接成功";
+      toast("连接成功");
+      if (sel === "__custom__" && r.models?.length && $("provCustomModels") && !$("provCustomModels").value.trim()) {
+        $("provCustomModels").value = r.models.slice(0, 10).join(", ");
+      }
+    } else {
+      if (msg) msg.textContent = r.error || "连接失败";
+      toast(r.error || "连接失败", true);
+    }
+  } catch (e) { if (msg) msg.textContent = e.message; toast(e.message, true); }
+}
+
+async function saveProviderKey() {
+  const sel = $("provSelect")?.value || "";
+  const apiKey = $("provKey")?.value.trim() || "";
+  const msg = $("provMsg");
+  if (!sel) return;
+  if (!apiKey) { if (msg) msg.textContent = "请填写 API Key"; return; }
+  let payload = null;
+  if (sel === "__custom__") {
+    const pid = ($("provCustomId")?.value.trim() || "custom").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48);
+    const baseUrl = $("provCustomBase")?.value.trim() || "";
+    const models = $("provCustomModels")?.value.trim() || "";
+    if (!/^https?:\/\//i.test(baseUrl)) { if (msg) msg.textContent = "Base URL 需以 http(s):// 开头"; return; }
+    if (!models) { if (msg) msg.textContent = "请填写至少一个模型 ID"; return; }
+    payload = { provider: pid, customProviderId: true, baseUrl, models, apiKey };
+  } else {
+    payload = { provider: sel, apiKey };
+  }
+  const btn = $("provSave");
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = "正在保存…";
+  try {
+    const r = await api("/api/models/providers", { method: "POST", body: payload });
+    if ($("provKey")) $("provKey").value = "";
+    if (msg) msg.textContent = "正在重启 pi…";
+    await restartPiAndRefreshModels();
+    const brand = brandOf(r.provider);
+    const m = pickModelForBrand(brand, r.provider);
+    if (m) await changeModel(`${m.provider}::${m.id}`);
+    await loadProviders();
+    if (msg) msg.textContent = "已启用";
+    toast(`供应商已添加并启用：${brandLabelFor(brand)}`);
+  } catch (e) {
+    if (msg) msg.textContent = e.message;
+    toast(e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteProviderKey(provider, label) {
+  const ok = await appConfirm({
+    title: "清除供应商 Key",
+    message: `清除 ${label || provider} 的 API Key？`,
+    confirmText: "清除",
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/models/providers/${encodeURIComponent(provider)}`, { method: "DELETE" });
+    toast("Key 已清除，正在重启 pi…");
+    await restartPiAndRefreshModels();
+    const map = configuredBrands();
+    if (!S.model || !map.has(brandOf(S.model.provider))) {
+      const firstBrand = map.keys().next().value;
+      if (firstBrand) { const m = pickModelForBrand(firstBrand); if (m) await changeModel(`${m.provider}::${m.id}`); }
+      else renderSettingsModelSelect();
+    }
+  } catch (e) { toast(e.message, true); }
 }
 
 // ---------------- 个性化主题下拉 ----------------
@@ -6912,6 +7285,7 @@ function bindThemeEvents() {
 async function openSettings() {
   openModalFocus($("settingsOverlay"), $("settingsClose"));
   loadSettingsIntoUi();
+  loadProviders().catch(() => {});
   loadResources().catch(() => {});
   loadVersion().catch(() => {});
   $("cfgPath").textContent = S.cfgPaths.file || "—";
@@ -7268,6 +7642,9 @@ function bindSettingsEvents() {
   }
 
   $("showThinking").onchange = (e) => patchSettings({ chat: { showThinking: e.target.checked } });
+  if ($("collapseThinking")) $("collapseThinking").onchange = (e) => {
+    patchSettings({ chat: { collapseThinking: e.target.checked } }).then(() => applyThinkingCollapse());
+  };
   $("showTools").onchange = (e) => patchSettings({ chat: { showTools: e.target.checked } });
   $("petAutoStart").onchange = (e) => patchSettings({ pet: { autoStart: e.target.checked } });
 
@@ -7310,36 +7687,6 @@ function bindSettingsEvents() {
       });
     };
   }
-  $("balAdd").onclick = () => {
-    const box = $("balForm");
-    const empty = box.querySelector(".bal-empty");
-    if (empty) empty.remove();
-    box.appendChild(buildBalanceProvider({ name: "", type: "deepseek", baseUrl: "https://api.deepseek.com", disabled: false, hasApiKey: false, apiKeyMasked: "" }, -1));
-  };
-  $("balSave").onclick = async () => {
-    const providers = collectBalanceProviders();
-    if (!providers.length) {
-      const ok = await appConfirm({
-        title: "余额查询不可用",
-        message: "当前没有供应商，保存后余额查询将不可用。",
-        detail: "确定继续保存吗？",
-        confirmText: "继续保存",
-      });
-      if (!ok) return;
-    }
-    $("balSave").disabled = true;
-    try {
-      S.balance = await api("/api/pet/balance", { method: "POST", body: { providers } });
-      renderBalanceForm();
-      toast("余额配置已保存");
-    } catch (e) { toast(e.message, true); }
-    finally { $("balSave").disabled = false; }
-  };
-  $("balOpenFile").onclick = async () => {
-    try { await api("/api/pet/balance/open", { method: "POST", body: {} }); toast("已打开 balance.json"); }
-    catch (e) { toast(e.message, true); }
-  };
-
   bindThemeEvents();
 
   $("petToggle2").onclick = () => petToggle(!S.petRunning);
@@ -7435,8 +7782,25 @@ function bindSettingsEvents() {
     if (e.target === $("piUpdateOverlay")) closePiUpdatePrompt();
   });
 
-  $("modelSelect2").onchange = (e) => changeModel(e.target.value);
+  $("modelSelect2").onchange = (e) => switchBrand(e.target.value);
+  if ($("modelAddKey")) $("modelAddKey").onclick = () => {
+    const sec = $("provSelect");
+    if (sec) { sec.scrollIntoView({ behavior: "smooth", block: "center" }); try { sec.focus(); } catch {} }
+  };
   $("thinkingSelect2").onchange = (e) => changeThinking(e.target.value);
+  if ($("provSelect")) $("provSelect").onchange = () => syncProviderCustomRows();
+  if ($("provSave")) $("provSave").onclick = () => saveProviderKey();
+  if ($("provTest")) $("provTest").onclick = () => testProviderConnection();
+  if ($("balFollowPi")) $("balFollowPi").onchange = async () => {
+    try {
+      S.balance = await api("/api/pet/balance", {
+        method: "POST",
+        body: { followPi: $("balFollowPi").checked },
+      });
+      renderBalanceForm();
+      toast($("balFollowPi").checked ? "已开启" : "已关闭");
+    } catch (e) { toast(e.message, true); }
+  };
 
   // ---- 连接与诊断面板 ----
   $("diagRecheck").onclick = async () => {
@@ -7529,10 +7893,12 @@ function bindSettingsEvents() {
 }
 
 // 聊天里的 http(s) 链接：交给 Windows 默认浏览器打开，别让 WebView 自己跳走
+// F-01 第二道兜底：不在协议白名单内的链接一律拦截，不导航
 document.addEventListener("click", (e) => {
   const a = e.target?.closest?.("a[href]");
   if (!a) return;
   const href = a.getAttribute("href") || "";
+  if (!safeUrl(href, "link")) { e.preventDefault(); e.stopPropagation(); return; }
   if (!/^https?:\/\//i.test(href)) return;
   e.preventDefault();
   api("/api/open-url", { method: "POST", body: { url: a.href } })
@@ -7978,8 +8344,7 @@ function bind() {
     const files = imgs.map((it) => it.getAsFile()).filter(Boolean);
     if (!files.length) return;
     e.preventDefault();
-    addFiles(files);
-    toast(`已粘贴 ${files.length} 张图片`);
+    addFiles(files).then((n) => { if (n > 0) toast(`已粘贴 ${n} 张图片`); });
   });
 
   // 拖拽时记录落点，供壳层拿到真实路径后决定是附件还是工作区操作
@@ -8153,13 +8518,18 @@ async function detectShell(timeout = 450) {
   // 并行拉取首屏数据 + 探测桌面端桥接（pywebview api 带短超时）
   // 历史消息不参与首屏并行：大会话 /api/messages 可能要几秒，
   // 先让设置/会话列表/连接先出来，正文走带占位的 loadHistory。
-  const [shellRes, stRes, snapRes, sessRes, thRes] = await Promise.allSettled([
+  const [shellRes, stRes, snapRes, sessRes, thRes, provRes] = await Promise.allSettled([
     detectShell(450),
     api("/api/settings"),
     api("/api/snapshot"),
     api("/api/sessions"),
     api("/api/themes"),
+    api("/api/models/providers"),
   ]);
+  if (provRes.status === "fulfilled") {
+    S.providers = provRes.value.providers || [];
+    S.brands = provRes.value.brands || [];
+  }
   if (S.gateShown) return;
 
   // 主题列表要在 applySettings 之前就位（要算 toned 色板和头像）
@@ -8184,12 +8554,15 @@ async function detectShell(timeout = 450) {
     renderSessions(S.sessions, "");
   }
 
+  loadProviders().catch(() => {});
+  api("/api/health").then((h) => applyAppVersion(h?.version)).catch(() => {});
   loadWorkspace().catch(() => {});
   connectWs();
   loadHistory().catch(() => {});
   refreshCtx();
-  setInterval(() => { if (document.visibilityState === "visible") petRefresh(); }, 8000);
-  setInterval(() => { if (document.visibilityState === "visible") refreshCtx(); }, 3000);
+  // F-11: 隐藏时停轮询，可见时降频（桌宠状态 / 上下文）
+  setInterval(() => { if (document.visibilityState === "visible") petRefresh(); }, 12000);
+  setInterval(() => { if (document.visibilityState === "visible") refreshCtx(); }, 5000);
 
   // 打开应用自动显示桌宠（后端无控制台窗口）
   // 打开应用时确保桌宠在跑（PowerShell 进程，无控制台窗口）

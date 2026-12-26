@@ -315,7 +315,7 @@
       <button class="snav" data-tab="resources"><span class="ico ico-puzzle" aria-hidden="true"></span><span>资源</span></button>
       <button class="snav" data-tab="diag"><span class="ico ico-activity" aria-hidden="true"></span><span>连接与诊断</span></button>
       <button class="snav" data-tab="about"><span class="ico ico-info" aria-hidden="true"></span><span>关于</span></button>
-      <div class="settings-ver">v1.4.0</div>
+      <div class="settings-ver"></div>
     </nav>
 
     <div class="settings-main">
@@ -405,6 +405,10 @@
             <label class="set-row clickable">
               <div class="set-label">显示思考过程</div>
               <div class="set-ctrl"><input type="checkbox" id="showThinking" class="set-check"></div>
+            </label>
+            <label class="set-row clickable">
+              <div class="set-label">折叠思考过程</div>
+              <div class="set-ctrl"><input type="checkbox" id="collapseThinking" class="set-check"></div>
             </label>
             <label class="set-row clickable">
               <div class="set-label">显示工具调用卡片</div>
@@ -505,14 +509,11 @@
 
           <div class="set-card">
             <div class="set-block">
-              <div class="set-block-head">余额配置 <span class="muted" id="balPath"></span></div>
-              <div id="balForm" class="bal-form"></div>
-              <div class="set-btns bal-actions">
-                <button class="btn ghost" id="balAdd">添加供应商</button>
-                <button class="btn ghost" id="balOpenFile">打开配置文件</button>
-                <button class="btn" id="balSave">保存</button>
-              </div>
-              <div class="set-val bal-hint" id="balHint"></div>
+              <div class="set-block-head">余额配置</div>
+              <label class="set-row clickable">
+                <div class="set-label">跟随 pi 当前模型自动查余额</div>
+                <div class="set-ctrl"><input type="checkbox" id="balFollowPi" class="set-check"></div>
+              </label>
             </div>
           </div>
         </section>
@@ -522,8 +523,11 @@
           <h2>模型</h2>
           <div class="set-card">
             <div class="set-row">
-              <div class="set-label">当前模型</div>
-              <div class="set-ctrl"><select class="mini-select wide" id="modelSelect2"></select></div>
+              <div class="set-label">模型品牌</div>
+              <div class="set-ctrl set-btns">
+                <select class="mini-select wide" id="modelSelect2"></select>
+                <button class="btn ghost" id="modelAddKey" type="button" hidden>添加 Key</button>
+              </div>
             </div>
             <div class="set-row">
               <div class="set-label">思考等级</div>
@@ -537,6 +541,43 @@
                 </select>
               </div>
             </div>
+          </div>
+          <div class="set-card">
+            <div class="set-block-head">添加供应商</div>
+            <div class="set-row">
+              <div class="set-label">供应商</div>
+              <div class="set-ctrl"><select class="mini-select wide" id="provSelect"></select></div>
+            </div>
+            <div class="set-row" id="provCustomIdRow" hidden>
+              <div class="set-label">自定义 Provider ID</div>
+              <div class="set-ctrl"><input class="text-input" id="provCustomId" type="text" placeholder="my-endpoint" autocomplete="off"></div>
+            </div>
+            <div class="set-row" id="provCustomBaseRow" hidden>
+              <div class="set-label">Base URL</div>
+              <div class="set-ctrl"><input class="text-input" id="provCustomBase" type="text" placeholder="https://example.com/v1" autocomplete="off"></div>
+            </div>
+            <div class="set-row" id="provCustomModelsRow" hidden>
+              <div class="set-label">模型 ID</div>
+              <div class="set-ctrl"><input class="text-input" id="provCustomModels" type="text" placeholder="model-a, model-b" autocomplete="off"></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label">API Key</div>
+              <div class="set-ctrl"><input class="text-input" id="provKey" type="password" placeholder="sk-..." autocomplete="new-password" spellcheck="false"></div>
+            </div>
+            <div class="set-row">
+              <div class="set-label"></div>
+              <div class="set-ctrl set-btns">
+                <button class="btn" id="provSave">保存并启用</button>
+                <button class="btn ghost" id="provTest">测试连接</button>
+                <span class="set-val" id="provMsg"></span>
+              </div>
+            </div>
+            <div class="set-block">
+              <div class="set-block-head">已配置 Key 的供应商</div>
+              <div class="res-list" id="provList"></div>
+            </div>
+          </div>
+          <div class="set-card">
             <div class="set-row">
               <div class="set-label">导入模型</div>
               <div class="set-ctrl set-btns">
@@ -670,7 +711,7 @@
               <div class="set-ctrl"><a href="/workbench.html" class="btn ghost set-link-btn" target="_blank" rel="noopener"><span class="ico sm ico-activity" aria-hidden="true"></span><span>打开状态调试页</span></a></div>
             </div>
           </div>
-          <div class="about-ver">pi-desktop v1.4.0</div>
+          <div class="about-ver">pi-desktop</div>
         </section>
       </div>
       <div class="settings-foot">

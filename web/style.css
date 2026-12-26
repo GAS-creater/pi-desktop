@@ -4033,3 +4033,13 @@ html[data-theme="light"] .image-viewer-overlay {
   transition: opacity .12s;
 }
 .fp-img-wrap:hover::after { opacity: 1; }
+
+/* 设置-模型：供应商行名称左对齐、其余内容右对齐 */
+.set-card .res-item.prov-item { justify-content: space-between; align-items: center; }
+.set-card .res-item.prov-item .rname { flex: 0 1 auto; min-width: 0; margin-right: auto; text-align: left; }
+.set-card .res-item.prov-item .rdesc { flex: 0 1 auto; min-width: 0; text-align: right; }
+.set-card .res-item.prov-item .btn { flex: none; }
+
+/* 设置-模型：选择表单文字居中 */
+.stab[data-tab="model"] .mini-select { text-align: center; text-align-last: center; }
+.stab[data-tab="model"] .mini-select option { text-align: center; }

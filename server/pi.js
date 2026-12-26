@@ -58,15 +58,28 @@ export class PiSession extends EventEmitter {
         this.emit("stdin_error", err);
       });
     }
-    this.#proc.on("exit", (code, signal) => {
+    const failPending = (msg) => {
       this.alive = false;
-      for (const { reject } of this.#pending.values()) {
-        reject(new Error(`pi 进程已退出 (code=${code}, signal=${signal})`));
+      for (const p of this.#pending.values()) {
+        try { clearTimeout(p.timer); } catch {}
+        try { p.reject(new Error(msg)); } catch {}
       }
       this.#pending.clear();
+    };
+    this.#proc.on("exit", (code, signal) => {
+      failPending(`pi 进程已退出 (code=${code}, signal=${signal})`);
       this.emit("exit", { code, signal });
     });
-    this.#proc.on("error", (err) => this.emit("fatal", err));
+    // F-08: spawn 失败（pi 不存在 / 无权限）必须立刻拒绝挂起命令，不能干等 15s 启动超时
+    this.#proc.on("error", (err) => {
+      const msg = `pi 启动失败: ${err?.message || err}`;
+      failPending(msg);
+      this.emit("fatal", err);
+      this.emit("spawn_failed", msg);
+    });
+    this.#proc.on("close", (code, signal) => {
+      if (this.#pending.size) failPending(`pi 进程已关闭 (code=${code}, signal=${signal})`);
+    });
 
     // 探活：拿到 get_state 才算就绪（15s 超时，避免启动永久挂起）
     let state;
@@ -151,8 +164,9 @@ export class PiSession extends EventEmitter {
         type,
         timeoutMs,
         since: startedAt,
+        timer,
         resolve: (v) => finish(resolve, v),
-        reject: (e) => finish(reject, e),
+        reject: (e) => { clearTimeout(timer); this.#pending.delete(id); reject(e); },
       });
       try {
         stdin.write(JSON.stringify(rec) + "\n", (err) => {

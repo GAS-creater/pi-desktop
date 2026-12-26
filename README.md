@@ -3,7 +3,7 @@
 给 [pi](https://github.com/earendil-works/pi-coding-agent) 做的本地桌面工作台：**会话列表 + 聊天为主**，桌宠独立运行但由它开关和设置。
 
 > 仓库：<https://github.com/GAS-creater/pi-desktop>
-> 状态：v1.4.0 —— 刷新窗口通道 / 左边栏 UI 与归档改造 / 拖拽与原生路径 / 原图查看器 / 应用内确认弹窗 / 桌宠拖拽修复
+> 状态：v1.4.5 —— 安全与稳定性加固 / 模型配置补完 / 桌宠余额跟随当前模型 / 思考过程折叠
 > 版本号规则：**按打包发布到 Windows 的次数递增，每次 +0.1**（v0.5 → v0.6 → v0.7…），不跟内部开发节奏跳号；
 > 用户说「热更新」时版本号仅象征性 +0.0.1（如 v0.6.1 → v0.6.2），其余打包仍按每次 +0.1；
 > 只在你明确强调“这次是重要更新”时才跳大版本
@@ -52,6 +52,19 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 2. **窗口壳不跑后端**。壳是纯 UI 宿主，后端可以独立存活（关窗口 ≠ 停服务）。好处是壳极轻，不用为个窗口装 150MB 的 Electron。
 
 ---
+
+## 已实现（v1.4.5）
+
+**v1.4.5 安全加固 / 稳定性修复 / 模型配置补完**
+- 安全：Markdown 链接与图片协议白名单 + URL 单次转义 + 点击兜底；文件读取 realpath 边界校验，symlink 越界/断链返回 400；生产环境调试接口关闭；依赖审计 0 漏洞
+- 输入与数据可靠：发送/插话失败回滚输入、附件与草稿；附件预算前后端统一并返回可读 413；流式输出不再反复落盘 state.json；编辑器行号栏仅在行数变化时重建
+- 桌面壳与后端自愈：单实例唤回托盘窗口；健康分类（同版本/旧版本/认证不一致/端口占用/离线）保守自愈 + 串行重启 + 端口释放校验 + 后端 stderr 落日志；多显示器与混合 DPI、坏 window.json 容错；pi spawn 快速失败与 60 秒崩溃预算
+- 跨进程与生命周期：桌宠事件 epoch 与 512KB 轮转；瞬时状态定时器取消与 runId 校验；通知单通道与轮询降频；日志轮转；版本号单一来源
+- 模型配置：设置 → 模型添加供应商（预设或自定义 OpenAI 兼容，只填 API Key，自动备份 + 权限 0600，保存前校验错误 Key）；品牌分层选择（设置选品牌，聊天选版本 + 思考强度，记忆每 provider 上次模型）；刷新/重启后恢复上次模型与思考等级
+- 桌宠余额：余额查询跟随 pi 当前模型自动同步 Key（DeepSeek / Kimi），单击桌宠显示 `模型名 xx.xx元`，气泡内容完整显示（最多两行）；设置页余额配置仅保留跟随开关
+- 聊天设置新增「折叠思考过程」开关
+- 自动化测试：`node:test` 9 项（Markdown 安全、realpath、transient 落盘、epoch/轮转、余额跟随、品牌映射、auth/models 合并、pi 快速失败）
+- （Windows 安装包已同步：`release/pi-desktop-v1.4.5-win64.zip`；测试版包体仅保留 1 套主题 `theme1` 与 1 套桌宠皮肤 `xiaomi`，完整皮肤库可按需导入）
 
 ## 已实现（v1.4.0）
 
@@ -217,7 +230,7 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 
 Windows 免安装版（约 20MB，解压后双击 `app\pi-desktop.exe`，不需要 Python）：
 
-**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v1.4.0-win64.zip>**
+**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v1.4.5-win64.zip>**
 
 > 需要 WSL2 + Ubuntu 里装好 pi，以及 WebView2 Runtime（Win11 自带）。
 > 桌宠素材已随包提供；想用自己的皮肤放进 `D:\pi-project\pi-desktop\pet\skins\`。
@@ -270,6 +283,15 @@ npm start                                   # 只起后端
 ---
 
 ## 打包
+
+**版本号统一管理**：唯一手改入口是仓库根 `VERSION`（如 `1.4.5`）。改完执行：
+
+```bash
+npm run version:sync    # 同步 package.json / package-lock.json / README.md / release/启动说明.txt
+npm run version:check   # 发布前校验各处版本与 zip 名一致
+```
+
+后端 `server/version.js`、Windows 壳 `desktop/app.py` 都直接读取 `VERSION`（打包时随 `pyinstaller.spec` 注入）；前端不硬编码版本号，由 `/api/health` 与快照在运行时注入；安装包文件名按 `release/pi-desktop-v<VERSION>-win64.zip` 生成。
 
 ```bash
 # 在 Windows 上（PyInstaller 已装）

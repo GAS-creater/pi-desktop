@@ -9,7 +9,10 @@
 import { spawn, execFile } from "node:child_process";
 import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, rmSync, mkdirSync, renameSync, statSync, copyFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import sharp from "sharp";
+import { providerPreset, brandLabelOf } from "./model-presets.js";
+import { readJsonFile, writeJsonAtomic } from "./jsonio.js";
 
 const IS_WSL = existsSync("/mnt/c/Windows");
 const PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
@@ -50,6 +53,9 @@ let skinsDir = "";
 // 是否在运行（按实例匹配，先声明供 configure 重置）
 let runningCache = { at: 0, value: false };
 let actionsOffset = 0;
+// F-04: 后端启动生成 epoch；桌宠发现 epoch 变化重置 seq
+export const PET_EPOCH = `${Date.now()}-${process.pid}`;
+const PET_EVENTS_MAX_BYTES = 512 * 1024;
 
 function applyPetPaths() {
   SHARED_DIR_WSL = String(SHARED_DIR_WSL || DEFAULT_SHARED_DIR).replace(/\/+$/, "");
@@ -105,6 +111,7 @@ export function configurePetChannel({ port = DEFAULT_PORT, sharedDir = "", state
       }
     }
   } catch {}
+  try { rotatePetEventsIfNeeded(); } catch {}
   return petChannelInfo();
 }
 
@@ -172,8 +179,21 @@ export function cachedPetRunning() {
 
 /** 热更新指令队列：追加一行 JSON，桌宠 400ms 内消费
  *  cmd: state(state,msg,ts?) | bubble(msg,secs?) | skin(skin) | reload | config */
+export function rotatePetEventsIfNeeded(force = false) {
+  try {
+    if (!existsSync(eventsFile)) return false;
+    const st = statSync(eventsFile);
+    if (!force && st.size < PET_EVENTS_MAX_BYTES) return false;
+    // 轮转：旧文件留一份 .old（覆盖），新文件从空开始；桌宠检测文件变短重置读取偏移
+    try { renameSync(eventsFile, `${eventsFile}.old`); } catch {}
+    writeFileSync(eventsFile, "", "utf8");
+    return true;
+  } catch { return false; }
+}
+
 export function sendPetEvent(ev) {
-  const rec = { ...ev, ts: ev?.ts ?? Date.now() };
+  rotatePetEventsIfNeeded();
+  const rec = { ...ev, epoch: ev?.epoch ?? PET_EPOCH, ts: ev?.ts ?? Date.now() };
   appendFileSync(eventsFile, JSON.stringify(rec) + "\n", "utf8");
   return { ok: true, event: rec };
 }
@@ -471,16 +491,125 @@ function readBalanceRaw() {
   return { providers: [] };
 }
 
-export function getBalanceConfig() {
-  const raw = readBalanceRaw();
+const AUTH_FILE = () => process.env.PI_AUTH_FILE || join(homedir(), ".pi", "agent", "auth.json");
+const MODELS_FILE = () => process.env.PI_MODELS_FILE || join(homedir(), ".pi", "agent", "models.json");
+
+function readPiAuth() {
+  const obj = readJsonFile(AUTH_FILE(), {});
+  return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
+}
+
+export function readProviderApiKey(provider) {
+  const auth = readPiAuth();
+  const rec = auth[provider];
+  if (!rec) return "";
+  if (typeof rec === "string") return rec.trim();
+  if (typeof rec === "object") {
+    const k = rec.key ?? rec.apiKey ?? rec.api_key ?? "";
+    return String(k || "").trim();
+  }
+  return "";
+}
+
+/** 根据 pi 当前模型构造自动余额条目（只对已知余额接口的供应商生效） */
+export function buildAutoBalance(provider, modelId = "") {
+  const pid = String(provider || "").trim();
+  if (!pid) return { entry: null, reason: "no-provider" };
+  const preset = providerPreset(pid);
+  if (!preset) return { entry: null, reason: "custom" };
+  if (!preset.balance) return { entry: null, reason: "unsupported" };
+  const key = readProviderApiKey(pid);
+  const b = preset.balance;
+  const name = b.name || preset.brandLabel || preset.label || pid;
+  const entry = { name, type: b.type === "json" ? "json" : "deepseek", disabled: !key, apiKey: key, _auto: "pi" };
+  if (entry.type === "json") {
+    entry.url = b.url;
+    entry.authHeader = b.authHeader || "Authorization";
+    entry.authPrefix = b.authPrefix || "Bearer ";
+    entry.amountPath = b.amountPath || "";
+    entry.currencyPath = b.currencyPath || "";
+    entry.scale = Number.isFinite(Number(b.scale)) ? Number(b.scale) : 1;
+    entry.unit = b.unit || "";
+    entry.label = b.label || "余额";
+    entry.extraPath = "";
+  } else {
+    entry.baseUrl = b.baseUrl || "https://api.deepseek.com";
+  }
   return {
-    exists: existsSync(balanceFile),
-    path: winPath(balanceFile),
-    providers: raw.providers.map((p, i) => sanitizeBalanceProvider(p, i)),
+    entry,
+    meta: {
+      provider: pid, modelId: modelId || "", name, brand: preset.brand, brandLabel: preset.brandLabel || preset.brand,
+      supported: true, hasApiKey: !!key, apiKeyMasked: maskApiKey(key),
+      note: key ? "" : "缺少 API Key",
+    },
   };
 }
 
-export function saveBalanceConfig(providers) {
+/** 把 pi 当前模型的余额同步进 balance.json（保留用户手动配置的条目） */
+export function syncPiBalance(provider, modelId = "") {
+  const raw = readBalanceRaw();
+  const manual = (raw.providers || []).filter((p) => p && p._auto !== "pi");
+  const followPi = raw.followPi !== false;
+  let { entry, meta } = buildAutoBalance(provider, modelId);
+  if (!meta) {
+    const pid = String(provider || "");
+    meta = {
+      provider: pid, modelId: modelId || "", name: brandLabelOf(pid) || pid || "未配置模型",
+      supported: false, hasApiKey: false, apiKeyMasked: "",
+      note: pid ? "该供应商暂不支持自动查余额，可在下方手动添加" : "pi 尚未选择模型",
+    };
+  }
+  const providers = entry && followPi ? [entry, ...manual] : manual;
+  const out = {
+    ...raw,
+    followPi,
+    piAuto: { ...meta, updatedAt: Date.now(), entry: entry || null },
+    providers,
+  };
+  try {
+    mkdirSync(SHARED_DIR_WSL, { recursive: true });
+    writeJsonAtomic(balanceFile, out, { backup: false, mode: 0o600 });
+  } catch {}
+  return { provider, modelId, meta, followPi };
+}
+
+/** 只切换「跟随 pi 当前模型」开关，保留已有手动配置与自动条目 */
+export function setBalanceFollowPi(followPi) {
+  const raw = readBalanceRaw();
+  const flag = !!followPi;
+  const autoEntry = (raw.providers || []).find((p) => p && p._auto === "pi")
+    || (raw.piAuto && raw.piAuto.entry && typeof raw.piAuto.entry === "object" ? raw.piAuto.entry : null);
+  const manual = (raw.providers || []).filter((p) => p && p._auto !== "pi");
+  const providers = flag && autoEntry ? [autoEntry, ...manual] : manual;
+  const out = { ...raw, followPi: flag, providers };
+  try {
+    mkdirSync(SHARED_DIR_WSL, { recursive: true });
+    writeJsonAtomic(balanceFile, out, { backup: false, mode: 0o600 });
+  } catch {}
+  return getBalanceConfig();
+}
+
+export function getBalanceConfig() {
+  const raw = readBalanceRaw();
+  const autoInfo = raw.piAuto && typeof raw.piAuto === "object" ? raw.piAuto : null;
+  return {
+    exists: existsSync(balanceFile),
+    path: winPath(balanceFile),
+    followPi: raw.followPi !== false,
+    piAuto: autoInfo ? {
+      provider: autoInfo.provider || "",
+      modelId: autoInfo.modelId || "",
+      name: autoInfo.name || "",
+      supported: !!autoInfo.supported,
+      hasApiKey: !!autoInfo.hasApiKey,
+      apiKeyMasked: autoInfo.apiKeyMasked || "",
+      note: autoInfo.note || "",
+    } : null,
+    providers: raw.providers.filter((p) => p && p._auto !== "pi").map((p, i) => sanitizeBalanceProvider(p, i)),
+  };
+}
+
+export function saveBalanceConfig(providers, opts = {}) {
   if (!Array.isArray(providers)) throw new Error("providers 必须是数组");
   if (providers.length > 20) throw new Error("供应商最多 20 个");
   const oldRaw = readBalanceRaw();
@@ -526,11 +655,11 @@ export function saveBalanceConfig(providers) {
       nextProviders.push({ name, type: "deepseek", disabled: !!p.disabled, apiKey, baseUrl });
     }
   });
-  const out = { ...oldRaw, providers: nextProviders };
-  const tmp = `${balanceFile}.tmp`;
+  const oldAuto = (oldRaw.providers || []).filter((p) => p && p._auto === "pi");
+  const followPi = opts.followPi === undefined ? oldRaw.followPi !== false : !!opts.followPi;
+  const out = { ...oldRaw, followPi, providers: followPi ? [...oldAuto, ...nextProviders] : nextProviders };
   mkdirSync(SHARED_DIR_WSL, { recursive: true });
-  writeFileSync(tmp, JSON.stringify(out, null, 2) + "\n", "utf8");
-  renameSync(tmp, balanceFile);
+  writeJsonAtomic(balanceFile, out, { backup: false, mode: 0o600 });
   return getBalanceConfig();
 }
 

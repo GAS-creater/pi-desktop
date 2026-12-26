@@ -72,6 +72,17 @@ $eventsFile = Join-Path $StateDir "pet.events.jsonl" # 热更新指令队列（�
 $legacyState = "D:\pi-pet\state.json"               # 旧扩展路径兼容（读取时取 ts 较新者）
 $skinCfg    = Join-Path $StateDir "skins.json"      # 记忆当前皮肤
 $logFile    = Join-Path $StateDir "pet.log"
+# F-14: pet.log 启动时按 2MB×2 轮转
+try {
+  if (Test-Path $logFile) {
+    $logSize = (Get-Item $logFile).Length
+    if ($logSize -gt (2 * 1024 * 1024)) {
+      $oldLog = $logFile + ".1"
+      if (Test-Path $oldLog) { Remove-Item $oldLog -Force -ErrorAction SilentlyContinue }
+      Move-Item $logFile $oldLog -Force -ErrorAction SilentlyContinue
+    }
+  }
+} catch {}
 $actionsFile = Join-Path $StateDir "pet.actions.jsonl"  # 桌宠 -> 后端动作队列
 $posFile    = Join-Path $StateDir "pet-pos.json"        # 位置记忆（物理像素）
 $script:utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -522,8 +533,7 @@ function Convert-ToDisplayText([string]$t) {
     [void]$sb.Append($c)
   }
   $out = $sb.ToString().Trim()
-  # v1.4.1: 气泡严格单行短文案（最多 15 个字，超出截断加省略号；余额如 DeepSeek ¥23.23 正好 15 字完整显示）
-  if ($out.Length -gt 15) { $out = $out.Substring(0, 14) + "…" }
+  # 余额/状态文案完整显示：不再按 15 字硬截断（放不下时由气泡自动换行最多 2 行）
   return $out
 }
 
@@ -557,9 +567,9 @@ function Split-BubbleLines([string]$text, $font, [double]$maxW, [int]$maxLines =
 # 预计算气泡版式（只在气泡出现时算一次）
 function New-BubbleLayout([string]$text) {
   $font = $script:bubbleFont
-  # 严格单行：限宽并按 1 行截断（超出加省略号）
+  # 内容完整优先：单行放得下就单行，放不下自动折成最多 2 行
   $maxTextW = $VIEW_W - 48
-  $lines = Split-BubbleLines $text $font $maxTextW 1
+  $lines = Split-BubbleLines $text $font $maxTextW 2
   if ($script:bubbleLineH -le 0) { $script:bubbleLineH = [double]$font.GetHeight($gfx) }
   $lineH = $script:bubbleLineH
   $textW = 0.0
@@ -571,7 +581,7 @@ function New-BubbleLayout([string]$text) {
   $bw = [int][Math]::Ceiling($textW) + 22
   if ($bw -lt 54) { $bw = 54 }
   if ($bw -gt ($VIEW_W - 20)) { $bw = $VIEW_W - 20 }
-  if ($bh -gt ($BUBBLE_H - 10)) { $bh = $BUBBLE_H - 10 }
+  if ($bh -gt ($BUBBLE_H - 4)) { $bh = $BUBBLE_H - 4 }
   return @{
     lines = $lines; font = $font; lineH = $lineH
     bw = $bw; bh = $bh
@@ -791,6 +801,7 @@ $script:stateStart = Get-Date; $script:lastPoll = @{}
 $script:lastMsg = ""; $script:stateTs = $null
 $script:evOwnerUntil = [DateTime]::MinValue
 $script:lastEvSeq = [long]-1
+$script:lastEvEpoch = ""
 $script:bubbleText = ""; $script:bubbleLayout = $null
 $script:bubblePersist = $false
 $script:bubbleShowAt = Get-Date; $script:bubbleHideAt = $null
@@ -934,6 +945,11 @@ function Open-BalanceConfig {
 }
 
 function Set-PetState([string]$name, [string]$msg) {
+  # F-13: 新状态到来时取消旧的瞬时恢复定时器
+  try {
+    if ($script:previewTimer) { $script:previewTimer.Stop() }
+    $script:previewDue = $false
+  } catch {}
   if (-not $frames.ContainsKey($name) -or $frames[$name].Count -eq 0) {
     if ($frames.ContainsKey("idle")) { $name = "idle" } else { return }
   }
@@ -1017,6 +1033,15 @@ function Invoke-PetEvent($ev) {
   if ($null -ne $ev.origin) {
     $o = ([string]$ev.origin).Trim().TrimEnd('/')
     if ($o -match '^https?://(127\.0\.0\.1|localhost)(:\d+)?$') { $script:origin = $o }
+  }
+  # F-04: 后端重启后 epoch 变化 -> 重置 seq 基准；旧事件缺 epoch 视为当前 epoch
+  if ($null -ne $ev.epoch) {
+    $ep = [string]$ev.epoch
+    if ($ep -and $ep -ne $script:lastEvEpoch) {
+      $script:lastEvEpoch = $ep
+      $script:lastEvSeq = [long]-1
+      Log "事件 epoch 切换 -> $ep"
+    }
   }
   if ($null -ne $ev.seq) {
     $seqVal = [long]-1

@@ -2,7 +2,7 @@
  * 只读文件访问 —— 给右侧文件面板用。
  * 安全约束：解析后的真实路径必须落在允许的根目录内（cwd 或 ~/.pi）。
  */
-import { readFileSync, statSync, readdirSync } from "node:fs";
+import { readFileSync, statSync, readdirSync, realpathSync, lstatSync } from "node:fs";
 import { resolve, relative, isAbsolute, join, basename, extname, dirname } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
@@ -49,6 +49,38 @@ export function normalizeTargetPath(p) {
   return s;
 }
 
+/** 取真实路径：已存在用 realpathSync；不存在则取最近存在祖先的 realpath 再拼接（F-07） */
+function realPathOf(abs) {
+  try {
+    return realpathSync(abs);
+  } catch (e) {
+    if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) throw e;
+  }
+  // 逐级向上找存在的祖先（断链也按不存在处理）
+  const parts = [];
+  let cur = abs;
+  for (let i = 0; i < 64; i++) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(basename(cur));
+    cur = parent;
+    try {
+      const real = realpathSync(cur);
+      return resolve(real, ...parts);
+    } catch (e) {
+      if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) continue;
+    }
+  }
+  return abs;
+}
+
+/** 真实路径化后的允许根目录（/mnt、/tmp 等根自身也可能被 symlink 指向） */
+function realRoots(cwd) {
+  return allowedRoots(cwd).map((r) => {
+    try { return realpathSync(r); } catch { return resolve(r); }
+  });
+}
+
 export function resolveSafe(cwd, p) {
   if (!p) throw new Error("缺少路径");
   let target = normalizeTargetPath(p);
@@ -56,9 +88,16 @@ export function resolveSafe(cwd, p) {
   if (target === "~") target = homedir();
   else if (target.startsWith("~/")) target = join(homedir(), target.slice(2));
   const abs = resolve(cwd, target);
-  const roots = allowedRoots(cwd);
-  if (!roots.some((r) => inside(r, abs))) throw new Error("路径不在允许范围内");
-  return abs;
+  let real;
+  try {
+    real = realPathOf(abs);
+  } catch (e) {
+    if (e && (e.code === "ELOOP" || e.code === "EACCES" || e.code === "EPERM")) throw new Error("路径无法访问（链接失效或无权限）");
+    throw e;
+  }
+  const roots = realRoots(cwd);
+  if (!roots.some((r) => inside(r, real))) throw new Error("路径不在允许范围内");
+  return real;
 }
 
 export function readForPanel(cwd, p) {

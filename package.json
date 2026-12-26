@@ -1,12 +1,16 @@
 {
   "name": "pi-desktop",
-  "version": "1.4.0",
+  "version": "1.4.5",
   "private": true,
   "type": "module",
   "description": "pi 的桌面工作台：会话列表 + 聊天为主，附桌宠控制",
   "scripts": {
     "start": "node server/index.js",
-    "dev": "node --watch server/index.js"
+    "dev": "node --watch server/index.js",
+    "test": "node --test server/*.test.mjs web/*.test.mjs",
+    "version:show": "node scripts/version.mjs show",
+    "version:sync": "node scripts/version.mjs sync",
+    "version:check": "node scripts/version.mjs check"
   },
   "dependencies": {
     "express": "^4.21.2",

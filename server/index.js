@@ -27,6 +27,11 @@ import { homedir } from "node:os";
 import { resolve, relative, isAbsolute } from "node:path";
 import { writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, statSync, copyFileSync, renameSync, appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { watch } from "node:fs";
+import { APP_VERSION } from "./version.js";
+import { PROVIDER_PRESETS, providerPreset, brandOf, brandLabelOf, brandList } from "./model-presets.js";
+import { readJsonFile, writeJsonAtomic } from "./jsonio.js";
+import { modelsFile, authFile, readAuthJson, mergeModelsProviders, writeProviderAuth, removeProviderKey, listProviders, validProviderId, maskApiKey as maskKey } from "./model-store.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(__dirname, "..", "web");
@@ -38,7 +43,6 @@ const argOf = (name, fallback) => {
 };
 const PORT = parseInt(argOf("port", process.env.PI_DESK_PORT || String(DEFAULT_PORT)), 10);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-const APP_VERSION = "1.4.0";
 const CONFIG_DIR = process.env.PI_DESK_CONFIG_DIR || join(homedir(), ".config", "pi-desktop");
 const LOG_DIR = join(CONFIG_DIR, "logs");
 const LOG_FILE_NAME = `server-${PORT}.log`;
@@ -108,6 +112,16 @@ let CWD = argOf("cwd", process.env.PI_DESK_CWD || process.cwd());
 
 const app = express();
 app.use(express.json({ limit: "32mb" }));
+// 请求体过大 / JSON 解析失败：返回可读中文错误（F-10）
+app.use((err, req, res, next) => {
+  if (err && (err.type === "entity.too.large" || err.status === 413)) {
+    return res.status(413).json({ error: "请求内容过大（超过 32MB），请减少图片数量或压缩后再发送" });
+  }
+  if (err && err.type === "entity.parse.failed") {
+    return res.status(400).json({ error: "请求 JSON 格式有误" });
+  }
+  return next(err);
+});
 
 // 鉴权：静态资源放行（前端自会显示「仅供桌面客户端使用」兜底页），/api/health 公开，其余 /api/* 需 token
 app.use((req, res, next) => {
@@ -341,6 +355,12 @@ function petViewState() {
   }
 }
 
+let petTransientTimer = null;
+function clearPetTransient() {
+  if (petTransientTimer) { clearTimeout(petTransientTimer); petTransientTimer = null; }
+  petTransientDone = "";
+}
+
 function syncPetApprovals(force = false) {
   if (!PET_DRIVE) return;
   try {
@@ -348,6 +368,8 @@ function syncPetApprovals(force = false) {
     const sig = JSON.stringify(items.map((i) => [i.id, i.title, i.tool, i.confirmable]));
     if (!force && sig === petLastApprovalSig) return;
     petLastApprovalSig = sig;
+    // F-13: 审批变化时取消旧瞬时状态定时器，防止稍后把状态覆写成 idle
+    clearPetTransient();
     petSeq++;
     pet.sendPetEvent({ cmd: "approval", items, origin: ORIGIN, ts: Date.now(), seq: petSeq });
   } catch {}
@@ -361,29 +383,37 @@ function syncPetViewState(force = false) {
     const now = Date.now();
     if (view.transient) {
       if (petTransientDone === view.key) return;
+      clearPetTransient();
       petTransientDone = view.key;
       petLastKey = view.key;
       petLastSentAt = now;
+      const runId = wb.state?.currentRunId || null;
       petSeq++;
-      pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, origin: ORIGIN, ts: now, seq: petSeq, authoritative: true });
+      pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, origin: ORIGIN, ts: now, seq: petSeq, authoritative: true, runId });
       const revertKey = view.key;
-      const t = setTimeout(() => {
+      petTransientTimer = setTimeout(() => {
         try {
           if (petTransientDone !== revertKey) return;
+          // 状态带 runId 校验：已经切到新 run 就不再用旧瞬时状态覆写
+          if ((wb.state?.currentRunId || null) !== runId) return;
+          petTransientTimer = null;
+          petTransientDone = "";
           petSeq++;
-          pet.sendPetEvent({ cmd: "state", state: "idle", msg: "", origin: ORIGIN, ts: Date.now(), seq: petSeq, authoritative: true });
+          pet.sendPetEvent({ cmd: "state", state: "idle", msg: "", origin: ORIGIN, ts: Date.now(), seq: petSeq, authoritative: true, runId });
           petLastKey = "idle";
         } catch {}
       }, view.revertAfter || 2200);
-      t.unref?.();
+      petTransientTimer.unref?.();
       return;
     }
     const needSend = force || view.key !== petLastKey || (view.heartbeat && now - petLastSentAt > 2400);
     if (!needSend) return;
+    // 新状态到来：取消旧的瞬时状态恢复定时器并清标记
+    clearPetTransient();
     petLastKey = view.key;
     petLastSentAt = now;
     petSeq++;
-    pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, origin: ORIGIN, ts: now, seq: petSeq, authoritative: true });
+    pet.sendPetEvent({ cmd: "state", state: view.state, msg: view.msg, origin: ORIGIN, ts: now, seq: petSeq, authoritative: true, runId: wb.state?.currentRunId || null });
   } catch {}
 }
 setInterval(() => { try { syncPetViewState(false); } catch {} }, 2000).unref?.();
@@ -469,14 +499,32 @@ async function handlePetAction(act) {
   }
 }
 
-setInterval(async () => {
-  try {
-    if (!PET_DRIVE) return;   // PI_DESK_PET_DRIVE=0 时才禁用
-    for (const act of pet.drainPetActions()) {
-      try { await handlePetAction(act); } catch {}
-    }
-  } catch {}
-}, 300).unref?.();
+let actionsDrainTimer = null;
+let actionsDraining = false;
+async function drainPetActionsSoon(delay = 40) {
+  if (actionsDrainTimer) clearTimeout(actionsDrainTimer);
+  actionsDrainTimer = setTimeout(async () => {
+    actionsDrainTimer = null;
+    if (actionsDraining) return;
+    actionsDraining = true;
+    try {
+      if (!PET_DRIVE) return;
+      for (const act of pet.drainPetActions()) {
+        try { await handlePetAction(act); } catch {}
+      }
+    } catch {} finally { actionsDraining = false; }
+  }, delay);
+  actionsDrainTimer.unref?.();
+}
+// F-11: 桌宠动作队列用 fs.watch 即时触发，低频兜底轮询
+try {
+  const actionsPath = join(pet.PET_STATE_DIR, "pet.actions.jsonl");
+  const watcher = watch(pet.PET_STATE_DIR, { persistent: false }, (_evt, filename) => {
+    if (!filename || String(filename).includes("pet.actions")) drainPetActionsSoon(40);
+  });
+  watcher.on("error", () => {});
+} catch {}
+setInterval(() => { drainPetActionsSoon(0); }, 2000).unref?.();
 
 wb.on("event", (ev) => {
   broadcast({ type: "workbench-event", data: { seq: ev.seq, ts: ev.ts, kind: ev.kind, transient: !!ev.transient } });
@@ -552,8 +600,54 @@ function attachPiListeners(p) {
     lastPiExit = null;
     lastPiError = null;
     lastRecoveredAt = Date.now();
-    crashTimes = [];
     lastState = state;
+    // 稳定运行 60 秒后才清零崩溃计数（期间再次崩溃仍计入预算）
+    try {
+      const stableTimer = setTimeout(() => {
+        if (p === pi && pi.alive) crashTimes = [];
+      }, 60000);
+      stableTimer.unref?.();
+    } catch {}
+    // 记忆机制：重新打开/刷新（含后端重启、切工作区、pi 恢复）后恢复上次选择的模型与思考等级
+    let effectiveState = state || {};
+    try {
+      const saved = config.getSettings().model || {};
+      let changed = false;
+      if (saved.provider && saved.id) {
+        const cur = effectiveState.model || {};
+        if (cur.provider !== saved.provider || cur.id !== saved.id) {
+          try {
+            const model = await p.setModel(saved.provider, saved.id);
+            effectiveState = { ...effectiveState, model };
+            changed = true;
+          } catch (e) {
+            console.warn(`[pi-desktop] 恢复上次模型失败: ${e.message}`);
+          }
+        }
+      }
+      if (saved.thinking) {
+        if (effectiveState.thinkingLevel !== saved.thinking) {
+          try {
+            await p.setThinkingLevel(saved.thinking);
+            effectiveState = { ...effectiveState, thinkingLevel: saved.thinking };
+            changed = true;
+          } catch (e) {
+            console.warn(`[pi-desktop] 恢复思考等级失败: ${e.message}`);
+          }
+        }
+      }
+      if (changed) {
+        lastState = effectiveState;
+        try { wb.syncSession(effectiveState); } catch {}
+      }
+    } catch {}
+    state = effectiveState;
+    lastState = state;
+    // pi 就绪后同步一次桌宠余额 / 保存当前模型归属
+    try {
+      const mm = state?.model || null;
+      if (mm?.provider) syncBalanceForModel(mm.provider, mm.id || "");
+    } catch {}
     try {
       wb.processReady({ pid: p.pid, cwd: CWD });
       wb.syncSession(state);
@@ -588,7 +682,8 @@ attachPiListeners(pi);
 function scheduleCrashRecovery(reason = "crash") {
   if (stoppingAll || recovering || piRestartTimer) return;
   const now = Date.now();
-  crashTimes = crashTimes.filter((t) => now - t < 30000);
+  // F-08: 只有稳定运行满 60 秒才算恢复（ready 不再清空 crashTimes）
+  crashTimes = crashTimes.filter((t) => now - t < 60000);
   if (crashTimes.length >= 3) {
     const msg = "pi 连续多次启动失败，已停止自动重启，请手动检查或重启";
     console.error("[pi-desktop] " + msg);
@@ -654,6 +749,9 @@ async function recoverPi(reason, opts = {}) {
     CWD = opts.cwd;
   }
   if (opts.resetSession) activeSessionPath = "";
+  // 重启 pi 后模型/命令列表可能变化（例如刚加了供应商 Key），强制重新拉取
+  lastModels = null;
+  lastCommands = null;
   resetStallSignals();
 
   piStarting = true;
@@ -791,6 +889,7 @@ async function snapshot() {
   if (pi.alive) {
     try { state = await pi.getState(); lastState = state; } catch {}
     if (state?.sessionFile) activeSessionPath = state.sessionFile;
+    if (state?.model?.provider) { try { syncBalanceForModel(state.model.provider, state.model.id || ""); } catch {} }
     if (!lastModels) { try { lastModels = await pi.getModels(); } catch {} }
     if (!lastCommands) { try { lastCommands = await pi.getCommands(); } catch {} }
   }
@@ -811,6 +910,8 @@ async function snapshot() {
       ...pet.skins(),
     },
     workbench: wb.summary(),
+    version: APP_VERSION,
+    modelSettings: config.getSettings().model || {},
   };
 }
 
@@ -1100,12 +1201,26 @@ app.get("/api/messages", async (_req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+function normalizeIncomingImages(images, res) {
+  const list = Array.isArray(images) ? images.filter((i) => i && i.data && i.mimeType) : [];
+  if (list.length > 8) {
+    res.status(413).json({ error: `图片最多 8 张（本次 ${list.length} 张），请减少后重试` });
+    return null;
+  }
+  let bytes = 0;
+  for (const i of list) bytes += Math.ceil(String(i.data || "").length * 0.75);
+  if (bytes > 24 * 1024 * 1024) {
+    res.status(413).json({ error: `图片总大小超过 24MB（当前约 ${Math.round(bytes / 1024 / 1024)}MB），请压缩后再发送` });
+    return null;
+  }
+  return list.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
+}
+
 app.post("/api/prompt", async (req, res) => {
   const { message, mode, images } = req.body || {};
   if (!message || !String(message).trim()) return res.status(400).json({ error: "消息为空" });
-  const imgs = Array.isArray(images)
-    ? images.filter((i) => i && i.data && i.mimeType).slice(0, 8).map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }))
-    : [];
+  const imgs = normalizeIncomingImages(images, res);
+  if (imgs === null) return;
   try {
     lastPromptAt = Date.now();
     promptPendingSince = Date.now();
@@ -1123,9 +1238,8 @@ app.post("/api/prompt", async (req, res) => {
 app.post("/api/steer", async (req, res) => {
   const { message, images } = req.body || {};
   // 插话也可能带图（截图/参考图），和 prompt 用同一套规范化
-  const imgs = Array.isArray(images)
-    ? images.filter((i) => i && i.data && i.mimeType).slice(0, 8).map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }))
-    : [];
+  const imgs = normalizeIncomingImages(images, res);
+  if (imgs === null) return;
   try {
     const data = await pi.steer(String(message || ""), imgs);
     wb.noteControl("steer", { message, images: imgs }, { ok: true, note: data && data.disposition });
@@ -1180,6 +1294,14 @@ app.post("/api/model", async (req, res) => {
     lastState = { ...(lastState || {}), model };
     wb.updateModel(model);
     wb.noteControl("set_model", { provider, modelId }, { ok: true });
+    // N-02: 主状态 + 每 provider 上次使用的模型（切品牌时恢复）
+    try {
+      const patch = { model: { provider: provider || model?.provider || "", id: modelId || model?.id || "" } };
+      if (provider && modelId) patch.model.lastByProvider = { [provider]: modelId };
+      config.saveSettings(patch);
+    } catch {}
+    // 模型切换后同步桌宠余额查询目标（跟随 pi 当前模型）
+    syncBalanceForModel(provider || model?.provider, modelId || model?.id);
     broadcast({ type: "status", data: { model } });
     res.json({ ok: true, model });
   } catch (e) {
@@ -1189,7 +1311,148 @@ app.post("/api/model", async (req, res) => {
 });
 
 // 导入模型：把 models.json 片段合并进 ~/.pi/agent/models.json（自动备份）
-const MODELS_FILE = process.env.PI_MODELS_FILE || join(homedir(), ".pi", "agent", "models.json");
+/** 当前 pi 模型变化后同步桌宠余额自动项（同一模型只写一次） */
+let lastBalanceSig = "";
+function syncBalanceForModel(provider, modelId, force = false) {
+  try {
+    if (!provider) return null;
+    const sig = `${provider}::${modelId || ""}`;
+    if (!force && sig === lastBalanceSig) return null;
+    lastBalanceSig = sig;
+    return pet.syncPiBalance(provider || "", modelId || "");
+  } catch { return null; }
+}
+
+function currentPiModel() {
+  return lastState?.model || (config.getSettings().model || {});
+}
+
+app.get("/api/models/providers", (_req, res) => {
+  try {
+    res.json({ ok: true, providers: listProviders(), brands: brandList() });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+/** 用 key 调 /models 验证连接；返回 {ok, status, error, models}，不落盘不写日志 */
+async function probeProviderConnection(provider, baseUrl, apiKey) {
+  const base = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(base)) return { ok: false, error: "缺少合法的 Base URL" };
+  let url = `${base}/models`;
+  const headers = { Accept: "application/json" };
+  if (provider === "anthropic" || base.includes("anthropic.com")) {
+    headers["x-api-key"] = apiKey;
+    headers["anthropic-version"] = "2023-06-01";
+  } else if (provider === "gemini" || base.includes("generativelanguage.googleapis.com")) {
+    url += `?key=${encodeURIComponent(apiKey)}`;
+  } else {
+    headers["Authorization"] = `Bearer ${apiKey}`;
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 8000);
+  let r;
+  try {
+    r = await fetch(url, { method: "GET", headers, signal: ac.signal });
+  } catch (e) {
+    clearTimeout(timer);
+    const msg = e?.name === "AbortError" ? "连接超时（8 秒）" : `网络不可达：${e?.message || e}`;
+    return { ok: false, network: true, error: msg };
+  }
+  clearTimeout(timer);
+  if (r.status === 401 || r.status === 403) return { ok: false, status: r.status, error: `API Key 无效或无权限（HTTP ${r.status}）` };
+  if (!r.ok) return { ok: false, status: r.status, error: `接口返回 HTTP ${r.status}（可继续保存，可能只是 /models 路径差异）` };
+  let models = [];
+  try {
+    const data = await r.json();
+    const arr = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+    models = arr.map((m) => String(m?.id ?? m?.name ?? "")).filter(Boolean).slice(0, 20);
+  } catch {}
+  return { ok: true, models };
+}
+
+// 测试连接（可选增强）：保存前用 key 调 /models 验证；不落盘任何配置
+app.post("/api/models/providers/test", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const provider = String(body.provider || "").trim();
+    const apiKey = String(body.apiKey || "").trim();
+    if (!provider || !apiKey) return res.status(400).json({ ok: false, error: "请填写供应商与 API Key" });
+    const preset = providerPreset(provider);
+    const baseUrl = String(body.baseUrl || preset?.baseUrl || "").trim();
+    const r = await probeProviderConnection(provider, baseUrl, apiKey);
+    res.status(r.error && !r.status ? 400 : 200).json({ ok: !!r.ok, models: r.models || [], error: r.error || "" });
+  } catch (e) {
+    res.status(200).json({ ok: false, error: e.message });
+  }
+});
+
+// N-01: 只填 API Key 添加内置供应商；或自定义 OpenAI 兼容端点（Base URL + Key + 模型 ID）
+app.post("/api/models/providers", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const provider = String(body.provider || "").trim();
+    const apiKey = String(body.apiKey || "").trim();
+    if (!provider || !validProviderId(provider)) {
+      return res.status(400).json({ error: "供应商 id 不合法" });
+    }
+    if (!apiKey) return res.status(400).json({ error: "请填写 API Key" });
+    if (apiKey.length > 512 || /\s/.test(apiKey)) return res.status(400).json({ error: "API Key 格式不对（不能包含空白）" });
+
+    const preset = providerPreset(provider);
+    if (preset && preset.builtin) {
+      // 保存前验证 Key：明确 401/403 直接报错且不落盘；网络不可达等允许先保存
+      const chk = await probeProviderConnection(provider, preset.baseUrl, apiKey);
+      if (chk.status === 401 || chk.status === 403) {
+        return res.status(400).json({ error: chk.error });
+      }
+      const backup = writeProviderAuth(provider, apiKey);
+      lastBalanceSig = "";
+      const cm = currentPiModel();
+      if (cm.provider) syncBalanceForModel(cm.provider, cm.id || "");
+      return res.json({ ok: true, provider, restartRequired: true, backup, authFile: authFile() });
+    }
+
+    // 自定义 / OpenAI 兼容端点
+    const baseUrl = String(body.baseUrl || "").trim();
+    if (!/^https?:\/\//i.test(baseUrl)) return res.status(400).json({ error: "自定义端点需要以 http(s):// 开头的 Base URL" });
+    let ids = [];
+    if (Array.isArray(body.models)) ids = body.models.map((x) => String(x ?? "").trim());
+    else if (typeof body.models === "string") ids = body.models.split(/[,，\n]/).map((x) => x.trim());
+    ids = [...new Set(ids.filter(Boolean))];
+    if (!ids.length) return res.status(400).json({ error: "请填写至少一个模型 ID（逗号分隔）" });
+    if (ids.length > 40) return res.status(400).json({ error: "模型 ID 最多 40 个" });
+    const pid = body.customProviderId ? provider : (providerPreset(provider) ? `custom-${provider}` : provider);
+    const chk = await probeProviderConnection(pid, baseUrl, apiKey);
+    if (chk.status === 401 || chk.status === 403) {
+      return res.status(400).json({ error: chk.error });
+    }
+    const fragment = {
+      providers: {
+        [pid]: {
+          baseUrl,
+          api: "openai-completions",
+          models: ids.map((id) => ({ id, name: id })),
+        },
+      },
+    };
+    const mr = mergeModelsProviders(fragment.providers);
+    const backup = writeProviderAuth(pid, apiKey);
+    res.json({ ok: true, provider: pid, restartRequired: true, backup, models: mr.models, modelsFile: modelsFile() });
+  } catch (e) {
+    res.status(400).json({ error: `保存失败：${e.message}` });
+  }
+});
+
+app.delete("/api/models/providers/:id", (req, res) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    if (!validProviderId(id)) return res.status(400).json({ error: "供应商 id 不合法" });
+    const r = removeProviderKey(id);
+    if (!r.removed) return res.json({ ok: true, provider: id, removed: false });
+    lastBalanceSig = "";
+    syncBalanceForModel(currentPiModel().provider || "", currentPiModel().id || "");
+    res.json({ ok: true, provider: id, removed: true, backup: r.backup, restartRequired: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 
 app.post("/api/models/import", (req, res) => {
   try {
@@ -1198,43 +1461,8 @@ app.post("/api/models/import", (req, res) => {
     const providers = obj?.providers && typeof obj.providers === "object" ? obj.providers
       : (obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null);
     if (!providers) return res.status(400).json({ error: "JSON 里没有 providers" });
-
-    let cur = {};
-    try { cur = JSON.parse(readFileSync(MODELS_FILE, "utf8")); } catch {}
-    if (!cur || typeof cur !== "object" || Array.isArray(cur)) cur = {};
-    if (!cur.providers || typeof cur.providers !== "object") cur.providers = {};
-
-    const touched = [];
-    let modelCount = 0;
-    for (const [pid, pv] of Object.entries(providers)) {
-      if (!pid || !pv || typeof pv !== "object" || Array.isArray(pv)) continue;
-      const models = Array.isArray(pv.models) ? pv.models.filter((m) => m && typeof m.id === "string" && m.id.trim()) : [];
-      if (!models.length && !pv.baseUrl) continue;
-      const prev = cur.providers[pid] || {};
-      const next = { ...prev, ...pv };
-      if (models.length) {
-        const byId = new Map((Array.isArray(prev.models) ? prev.models : []).map((m) => [m?.id, m]));
-        for (const m of models) {
-          byId.set(m.id, { ...(byId.get(m.id) || {}), ...m });
-          modelCount++;
-        }
-        next.models = [...byId.values()];
-      }
-      cur.providers[pid] = next;
-      touched.push(pid);
-    }
-    if (!touched.length) return res.status(400).json({ error: "没找到可导入的 provider/model（需要 baseUrl 或 models[].id）" });
-
-    mkdirSync(dirname(MODELS_FILE), { recursive: true });
-    let backup = "";
-    if (existsSync(MODELS_FILE)) {
-      backup = `${MODELS_FILE}.bak-${Date.now()}`;
-      copyFileSync(MODELS_FILE, backup);
-    }
-    const tmp = `${MODELS_FILE}.tmp`;
-    writeFileSync(tmp, JSON.stringify(cur, null, 2) + "\n", "utf8");
-    renameSync(tmp, MODELS_FILE);
-    res.json({ ok: true, providers: touched, models: modelCount, backup, note: "重启 pi 后生效" });
+    const r = mergeModelsProviders(providers);
+    res.json({ ok: true, providers: r.providers, models: r.models, backup: r.backup, note: "重启 pi 后生效" });
   } catch (e) {
     res.status(400).json({ error: `导入失败：${e.message}` });
   }
@@ -1244,6 +1472,7 @@ app.post("/api/thinking", async (req, res) => {
   const level = String(req.body.level);
   try {
     const data = await pi.setThinkingLevel(level);
+    try { config.saveSettings({ model: { thinking: level } }); } catch {}
     wb.noteControl("set_thinking_level", { level }, { ok: true });
     res.json({ ok: true, data });
   } catch (e) {
@@ -1388,7 +1617,8 @@ app.get("/api/workbench/events", (req, res) => {
 app.get("/api/workbench/dir", (_req, res) => {
   res.json({ dir: wb.dir, eventsFile: wb.eventsFile, stateFile: wb.stateFile });
 });
-// 调试用：注入一条 pi 事件（仅本机 127.0.0.1 服务）
+// 调试用：注入一条 pi 事件（仅本机 127.0.0.1 服务；F-14 生产配置下不注册）
+if (process.env.PI_DESK_DEBUG === "1") {
 app.post("/api/workbench/debug/event", (req, res) => {
   try {
     const body = req.body || {};
@@ -1402,6 +1632,7 @@ app.post("/api/workbench/debug/reset", (_req, res) => {
   wb.reset();
   res.json({ ok: true });
 });
+}
 
 // ---------- 工作区（项目切换 / 文件树 / @ 文件索引 / 全文搜索） ----------
 function isBusy() {
@@ -1657,12 +1888,32 @@ app.post("/api/pet/preview", async (req, res) => {
 });
 
 // 余额配置（可视化编辑 balance.json；密钥只回掩码）
+// 自动跟随 pi 当前模型：GET 时先按当前模型同步一次 balance.json
 app.get("/api/pet/balance", (_req, res) => {
-  try { res.json(pet.getBalanceConfig()); } catch (e) { res.status(500).json({ error: e.message }); }
+  try {
+    const m = currentPiModel();
+    syncBalanceForModel(m.provider || "", m.id || "");
+    res.json(pet.getBalanceConfig());
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post("/api/pet/balance", (req, res) => {
-  try { res.json(pet.saveBalanceConfig(req.body?.providers)); }
-  catch (e) { res.status(400).json({ error: e.message }); }
+  try {
+    if (req.body && Array.isArray(req.body.providers)) {
+      const r = pet.saveBalanceConfig(req.body.providers, { followPi: req.body.followPi });
+      if (r.followPi) { lastBalanceSig = ""; const m = currentPiModel(); syncBalanceForModel(m.provider || "", m.id || ""); }
+      return res.json(pet.getBalanceConfig());
+    }
+    // 仅切换跟随开关（简化后的设置页只传 followPi）
+    pet.setBalanceFollowPi(req.body?.followPi !== false);
+    const m = currentPiModel();
+    if (req.body?.followPi !== false && m.provider) {
+      lastBalanceSig = "";
+      syncBalanceForModel(m.provider || "", m.id || "");
+    }
+    res.json(pet.getBalanceConfig());
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 app.post("/api/pet/balance/open", async (_req, res) => {
   try { res.json(await pet.openBalanceConfigFile()); }
