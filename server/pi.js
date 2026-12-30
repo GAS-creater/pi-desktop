@@ -211,6 +211,7 @@ export class PiSession extends EventEmitter {
 
   setModel(provider, modelId) { return this.command("set_model", { provider, modelId }); }
   setThinkingLevel(level) { return this.command("set_thinking_level", { level }); }
+  getAvailableThinkingLevels() { return this.command("get_available_thinking_levels"); }
   compact(customInstructions) {
     const payload = typeof customInstructions === "string" && customInstructions.trim()
       ? { customInstructions: customInstructions.trim() }

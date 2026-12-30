@@ -781,6 +781,10 @@ button { cursor: pointer; }
 .mp-think[data-level="2"] { --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
 .mp-think[data-level="3"] { --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
 .mp-think[data-level="4"] { --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
+.mp-think[data-level="5"] { --think-color: color-mix(in srgb, var(--accent) 55%, #000); --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
+.mp-think[data-level="6"] { --think-color: color-mix(in srgb, var(--accent) 45%, #000); --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
+.mp-think.mp-think-off { opacity: 0.72; }
+.mp-range:disabled { cursor: not-allowed; opacity: 0.35; }
 .mp-think-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .mp-think-head .mp-title { padding: 0; font-size: 12px; color: var(--text-dim); }
 .mp-think-val {

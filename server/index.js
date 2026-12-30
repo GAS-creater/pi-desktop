@@ -158,6 +158,7 @@ let pi = createPi(CWD);
 
 // 最近一次已知状态，给新连接做快照
 let lastState = null;
+let lastThinkingLevels = null; // 当前模型实际支持的思考档位（get_available_thinking_levels）
 let lastModels = null;
 let lastCommands = null;
 let remoteModelState = {};   // provider -> 最近一次远端 /models 探测结果
@@ -558,6 +559,74 @@ async function syncWorkbenchSession() {
   try { wb.syncSession(await pi.getState()); } catch {}
 }
 
+/** 拉取当前模型支持的思考档位；失败时保留旧值 */
+async function refreshThinkingLevels() {
+  if (!pi.alive) return lastThinkingLevels;
+  try {
+    const d = await pi.getAvailableThinkingLevels();
+    const levels = Array.isArray(d?.levels) && d.levels.length ? d.levels : null;
+    if (levels) lastThinkingLevels = levels;
+  } catch (e) {
+    console.warn(`[pi-desktop] 获取思考档位失败: ${e.message}`);
+  }
+  return lastThinkingLevels;
+}
+
+const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** 模型不支持所设档位时，就近上取一个支持的档位（宁多想一点，不少想） */
+function pickThinkingFallback(want, levels) {
+  if (!Array.isArray(levels) || !levels.length || !want) return want;
+  if (levels.includes(want)) return want;
+  const rank = (l) => { const i = THINKING_ORDER.indexOf(l); return i < 0 ? THINKING_ORDER.length : i; };
+  const sorted = levels.slice().sort((a, b) => rank(a) - rank(b));
+  const atLeast = sorted.find((l) => rank(l) >= rank(want));
+  return atLeast || sorted[sorted.length - 1] || want;
+}
+
+/**
+ * 记忆机制：把 pi-desktop 设置里保存的模型 / 思考等级套到当前 pi 会话上。
+ * 用于 pi 重启、切工作区、以及「新建会话」（pi 新会话会回落到 ~/.pi/agent/settings.json 默认模型）之后。
+ * 返回 { state, changed }，state 为套用后的状态。
+ */
+async function applySavedModelAndThinking(p, state) {
+  let effectiveState = state || {};
+  let changed = false;
+  try {
+    const saved = config.getSettings().model || {};
+    if (saved.provider && saved.id) {
+      const cur = effectiveState.model || {};
+      if (cur.provider !== saved.provider || cur.id !== saved.id) {
+        try {
+          const model = await p.setModel(saved.provider, saved.id);
+          effectiveState = { ...effectiveState, model };
+          changed = true;
+        } catch (e) {
+          console.warn(`[pi-desktop] 恢复上次模型失败: ${e.message}`);
+        }
+      }
+    }
+    const levels = await refreshThinkingLevels();
+    const desired = saved.thinking || effectiveState.thinkingLevel;
+    if (desired) {
+      // 保存的档位可能在当前模型上不存在（如 deepseek 的 medium 被映射为 null），就近上取
+      const target = pickThinkingFallback(desired, levels);
+      if (effectiveState.thinkingLevel !== target) {
+        try {
+          await p.setThinkingLevel(target);
+          effectiveState = { ...effectiveState, thinkingLevel: target };
+          changed = true;
+        } catch (e) {
+          console.warn(`[pi-desktop] 恢复思考等级失败: ${e.message}`);
+        }
+      }
+      // 注意：不把收敛后的档位回写设置。保存的意图属于用户可能切去的其它模型，
+      // 例如在 qwen（无思考）上启动不应抹掉为 deepseek 选的 low；真正提交以 /api/thinking 为准。
+    }
+  } catch {}
+  return { state: effectiveState, changed };
+}
+
 function attachPiListeners(p) {
   p.on("event", (rec) => {
     markPiActivity("event:" + (rec?.type || ""));
@@ -611,39 +680,12 @@ function attachPiListeners(p) {
       stableTimer.unref?.();
     } catch {}
     // 记忆机制：重新打开/刷新（含后端重启、切工作区、pi 恢复）后恢复上次选择的模型与思考等级
-    let effectiveState = state || {};
-    try {
-      const saved = config.getSettings().model || {};
-      let changed = false;
-      if (saved.provider && saved.id) {
-        const cur = effectiveState.model || {};
-        if (cur.provider !== saved.provider || cur.id !== saved.id) {
-          try {
-            const model = await p.setModel(saved.provider, saved.id);
-            effectiveState = { ...effectiveState, model };
-            changed = true;
-          } catch (e) {
-            console.warn(`[pi-desktop] 恢复上次模型失败: ${e.message}`);
-          }
-        }
-      }
-      if (saved.thinking) {
-        if (effectiveState.thinkingLevel !== saved.thinking) {
-          try {
-            await p.setThinkingLevel(saved.thinking);
-            effectiveState = { ...effectiveState, thinkingLevel: saved.thinking };
-            changed = true;
-          } catch (e) {
-            console.warn(`[pi-desktop] 恢复思考等级失败: ${e.message}`);
-          }
-        }
-      }
-      if (changed) {
-        lastState = effectiveState;
-        try { wb.syncSession(effectiveState); } catch {}
-      }
-    } catch {}
-    state = effectiveState;
+    const restored = await applySavedModelAndThinking(p, state);
+    state = restored.state;
+    if (restored.changed) {
+      lastState = state;
+      try { wb.syncSession(state); } catch {}
+    }
     lastState = state;
     // pi 就绪后同步一次桌宠余额 / 保存当前模型归属
     try {
@@ -1141,6 +1183,7 @@ async function snapshot() {
     if (state?.model?.provider) { try { syncBalanceForModel(state.model.provider, state.model.id || ""); } catch {} }
     if (!lastModels || !Array.isArray(lastModels)) { try { await refreshAvailableModels(); } catch {} }
     if (!lastCommands) { try { lastCommands = await pi.getCommands(); } catch {} }
+    if (!lastThinkingLevels) { try { await refreshThinkingLevels(); } catch {} }
   }
   return {
     cwd: CWD,
@@ -1160,6 +1203,7 @@ async function snapshot() {
     },
     workbench: wb.summary(),
     version: APP_VERSION,
+    thinkingLevels: lastThinkingLevels,
     modelSettings: config.getSettings().model || {},
   };
 }
@@ -1340,6 +1384,7 @@ app.post("/api/sessions/switch", async (req, res) => {
     lastSessionSwitchAt = Date.now();
     markPiActivity("switch_session");
     wb.noteControl("switch_session", { sessionPath: path }, { ok: true });
+    refreshThinkingLevels().catch(() => {});
     syncWorkbenchSession();
     refreshWorkbenchStats(250);
     if (cachedJson) {
@@ -1366,9 +1411,35 @@ app.post("/api/sessions/new", async (_req, res) => {
     lastSessionSwitchAt = Date.now();
     markPiActivity("new_session");
     wb.noteControl("new_session", {}, { ok: true });
-    syncWorkbenchSession();
+    // 新建会话时 pi 会按全局默认模型重建运行时，这里恢复 pi-desktop 记住的模型与思考等级，
+    // 避免"新建会话后模型被切回默认"（模型与界面记忆不一致）
+    let restoredNew = { state: lastState, changed: false };
+    try {
+      const st = await pi.getState().catch(() => lastState);
+      restoredNew = await applySavedModelAndThinking(pi, st);
+    } catch (e) {
+      console.warn(`[pi-desktop] 新会话恢复模型失败: ${e.message}`);
+    }
+    if (restoredNew.changed) {
+      lastState = restoredNew.state;
+      try { wb.syncSession(lastState); } catch {}
+      try { if (lastState?.model) wb.updateModel(lastState.model); } catch {}
+      try {
+        if (lastState?.model?.provider) syncBalanceForModel(lastState.model.provider, lastState.model.id || "");
+      } catch {}
+      broadcast({
+        type: "status",
+        data: {
+          model: lastState?.model,
+          thinkingLevel: lastState?.thinkingLevel,
+          thinkingLevels: lastThinkingLevels,
+        },
+      });
+    } else {
+      syncWorkbenchSession();
+    }
     refreshWorkbenchStats(250);
-    res.json({ ok: true });
+    res.json({ ok: true, model: lastState?.model || null, thinkingLevel: lastState?.thinkingLevel || null, levels: lastThinkingLevels });
   } catch (e) {
     wb.noteControl("new_session", {}, { ok: false, error: e.message });
     res.status(500).json({ error: e.message });
@@ -1541,6 +1612,18 @@ app.post("/api/model", async (req, res) => {
   try {
     const model = await pi.setModel(provider, modelId);
     lastState = { ...(lastState || {}), model };
+    // 切模型后：刷新新模型支持的档位，把当前档位收敛到支持范围内
+    const levels = await refreshThinkingLevels();
+    let thinkingLevel = lastState?.thinkingLevel || null;
+    try {
+      const st = await pi.getState();
+      if (st?.thinkingLevel) { thinkingLevel = st.thinkingLevel; lastState = { ...(lastState || {}), thinkingLevel }; }
+    } catch {}
+    const target = pickThinkingFallback(thinkingLevel, levels);
+    if (target && target !== thinkingLevel) {
+      try { await pi.setThinkingLevel(target); thinkingLevel = target; lastState = { ...(lastState || {}), thinkingLevel }; } catch {}
+      // 同理不覆写保存档位，保留用户在有思考模型上的选择意图
+    }
     wb.updateModel(model);
     wb.noteControl("set_model", { provider, modelId }, { ok: true });
     // N-02: 主状态 + 每 provider 上次使用的模型（切品牌时恢复）
@@ -1551,8 +1634,8 @@ app.post("/api/model", async (req, res) => {
     } catch {}
     // 模型切换后同步桌宠余额查询目标（跟随 pi 当前模型）
     syncBalanceForModel(provider || model?.provider, modelId || model?.id);
-    broadcast({ type: "status", data: { model } });
-    res.json({ ok: true, model });
+    broadcast({ type: "status", data: { model, thinkingLevel, thinkingLevels: lastThinkingLevels } });
+    res.json({ ok: true, model, thinkingLevel, levels: lastThinkingLevels });
   } catch (e) {
     wb.noteControl("set_model", { provider, modelId }, { ok: false, error: e.message });
     res.status(500).json({ error: e.message });
@@ -1888,7 +1971,7 @@ app.post("/api/thinking", async (req, res) => {
     const data = await pi.setThinkingLevel(level);
     try { config.saveSettings({ model: { thinking: level } }); } catch {}
     wb.noteControl("set_thinking_level", { level }, { ok: true });
-    res.json({ ok: true, data });
+    res.json({ ok: true, data, levels: lastThinkingLevels });
   } catch (e) {
     wb.noteControl("set_thinking_level", { level }, { ok: false, error: e.message });
     res.status(500).json({ error: e.message });

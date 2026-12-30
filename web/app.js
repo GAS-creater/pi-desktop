@@ -70,6 +70,7 @@ const S = {
   models: [],
   model: null,
   thinking: null,
+  thinkingLevels: null, // 当前模型支持的档位；null = 未知（退回默认列表）
   discoveredPage: 0,
   providers: [],
   brands: [],
@@ -1474,7 +1475,8 @@ function onEvent(ev) {
 
     case "thinking_level_changed":
       S.thinking = ev.level;
-      if ($("thinkingSelect2")) $("thinkingSelect2").value = ev.level;
+      renderThinkingSelect();
+      updateThinkSliderView(ev.level);
       renderModelPicker();
       break;
 
@@ -5803,10 +5805,9 @@ function applySnapshot(s) {
   applyPet(s.pet);
   if (s.workbench) onWorkbenchSummary(s.workbench);
 
-  if (s.state?.thinkingLevel) {
-    S.thinking = s.state.thinkingLevel;
-    if ($("thinkingSelect2")) $("thinkingSelect2").value = S.thinking;
-  }
+  if (Array.isArray(s.thinkingLevels) && s.thinkingLevels.length) S.thinkingLevels = s.thinkingLevels;
+  if (s.state?.thinkingLevel) S.thinking = s.state.thinkingLevel;
+  renderThinkingSelect();
   if (s.state?.model) S.model = s.state.model;
   if (s.modelSettings && S.settings) {
     const prev = S.settings.model || {};
@@ -5830,6 +5831,26 @@ function applySnapshot(s) {
 
 // ---------------- 模型 / 思考：品牌分层（N-02） ----------------
 const THINK_LEVELS = ["off", "low", "medium", "high", "max"];
+const THINK_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+// 当前模型实际支持的档位（后端取自 pi 的 get_available_thinking_levels）
+function activeThinkLevels() {
+  const list = (Array.isArray(S.thinkingLevels) && S.thinkingLevels.length ? S.thinkingLevels : THINK_LEVELS).slice();
+  const rank = (l) => { const i = THINK_ORDER.indexOf(l); return i < 0 ? THINK_ORDER.length : i; };
+  return list.sort((a, b) => rank(a) - rank(b));
+}
+
+function renderThinkingSelect() {
+  const sel = $("thinkingSelect2");
+  if (!sel) return;
+  const levels = activeThinkLevels();
+  if (S.thinking && !levels.includes(S.thinking)) levels.push(S.thinking);
+  sel.innerHTML = levels.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+  sel.value = S.thinking || "medium";
+  const noThink = levels.length === 1 && levels[0] === "off";
+  sel.disabled = noThink;
+  sel.title = noThink ? "当前模型不支持思考档位" : "仅显示当前模型支持的档位";
+}
 
 /** 后端统一模型目录：品牌 → 槽位 → 模型（前端不再维护第二套品牌映射） */
 function catalogBrands() {
@@ -6098,13 +6119,25 @@ function updateThinkSliderView(level = S.thinking || "medium") {
   const range = $("mpThinkRange");
   const wrap = $("mpThink");
   if (!range || !wrap) return;
-  const idx = Math.max(0, THINK_LEVELS.indexOf(level));
+  const levels = activeThinkLevels();
+  // 刻度与滑杆上限跟随模型档位数量重建
+  const ticks = $("mpThinkTicks");
+  if (ticks && ticks.children.length !== levels.length) {
+    ticks.innerHTML = levels.map(() => '<span class="mp-tick"></span>').join("");
+  }
+  range.max = String(Math.max(0, levels.length - 1));
+  let idx = levels.indexOf(level);
+  if (idx < 0) idx = Math.min(Math.max(0, THINK_ORDER.indexOf(level)), levels.length - 1);
+  const cur = levels[idx] || level;
   range.value = String(idx);
-  wrap.style.setProperty("--pct", String(idx / (THINK_LEVELS.length - 1)));
-  range.setAttribute("aria-valuetext", THINK_LEVELS[idx]);
+  wrap.style.setProperty("--pct", String(idx / Math.max(1, levels.length - 1)));
+  range.setAttribute("aria-valuetext", cur);
   wrap.dataset.level = String(idx);
+  const noThink = levels.length === 1 && levels[0] === "off"; // pi 约定：不支持思考的模型只返回 ["off"]
+  range.disabled = noThink;
+  wrap.classList.toggle("mp-think-off", noThink);
   const val = $("mpThinkVal");
-  if (val) val.textContent = THINK_LEVELS[idx];
+  if (val) val.textContent = noThink ? "不支持" : cur;
   wrap.querySelectorAll(".mp-tick").forEach((tick, i) => {
     tick.dataset.hit = idx > 0 && i <= idx ? "1" : "0";
   });
@@ -6137,8 +6170,10 @@ async function changeModel(val) {
   const [provider, modelId] = String(val || "").split("::");
   if (!provider || !modelId) return;
   try {
-    await api("/api/model", { method: "POST", body: { provider, modelId } });
+    const r = await api("/api/model", { method: "POST", body: { provider, modelId } });
     S.model = { provider, id: modelId };
+    if (Array.isArray(r?.levels) && r.levels.length) S.thinkingLevels = r.levels;
+    if (r?.thinkingLevel) S.thinking = r.thinkingLevel;
     // 记住每个 provider 上次使用的版本（切品牌时恢复）
     if (S.settings) {
       S.settings.model = S.settings.model || {};
@@ -6148,6 +6183,7 @@ async function changeModel(val) {
     }
     renderSettingsModelSelect();
     renderModelPicker();
+    renderThinkingSelect();
     closeModelPicker();
     toast(`已切到 ${brandLabelFor(provider)} · ${modelId}`);
   } catch (err) { toast(err.message, true); }
@@ -6155,10 +6191,11 @@ async function changeModel(val) {
 
 async function changeThinking(level, { keepOpen = false } = {}) {
   try {
-    await api("/api/thinking", { method: "POST", body: { level } });
+    const r = await api("/api/thinking", { method: "POST", body: { level } });
     S.thinking = level;
+    if (Array.isArray(r?.levels) && r.levels.length) S.thinkingLevels = r.levels;
     if (S.settings) { S.settings.model = S.settings.model || {}; S.settings.model.thinking = level; }
-    if ($("thinkingSelect2")) $("thinkingSelect2").value = level;
+    renderThinkingSelect();
     renderModelPicker();
     if (!keepOpen) closeModelPicker();
   } catch (err) {
@@ -6723,8 +6760,11 @@ function handleStatusMessage(d = {}) {
       setPiState("disconnected", d.reason || null);
     }
   }
-  if (d.model) {
-    applySnapshot({ state: { model: d.model }, models: S.models, alive: true, cwd: $("cwdPath").textContent });
+  if (d.model || d.thinkingLevel || Array.isArray(d.thinkingLevels)) {
+    const st = {};
+    if (d.model) st.model = d.model;
+    if (d.thinkingLevel) st.thinkingLevel = d.thinkingLevel;
+    applySnapshot({ state: st, thinkingLevels: d.thinkingLevels, models: S.models, alive: true, cwd: $("cwdPath").textContent });
   }
 }
 
@@ -8465,15 +8505,18 @@ function bind() {
   $("modelPickerBtn").onclick = (e) => { e.stopPropagation(); closeInputMenu(); toggleModelPicker(); };
   $("modelPickerPop").addEventListener("click", (e) => e.stopPropagation());
   renderModelPicker();
+  renderThinkingSelect();
 
-  // 思考强度滑块：拖动即时预览颜色，松手提交
+  // 思考强度滑块：刻度跟随当前模型支持的档位；拖动即时预览颜色，松手提交
   $("mpThinkRange").addEventListener("input", (e) => {
-    const idx = Math.max(0, Math.min(THINK_LEVELS.length - 1, Number(e.target.value) || 0));
-    updateThinkSliderView(THINK_LEVELS[idx]);
+    const levels = activeThinkLevels();
+    const idx = Math.max(0, Math.min(levels.length - 1, Number(e.target.value) || 0));
+    updateThinkSliderView(levels[idx]);
   });
   $("mpThinkRange").addEventListener("change", (e) => {
-    const idx = Math.max(0, Math.min(THINK_LEVELS.length - 1, Number(e.target.value) || 0));
-    changeThinking(THINK_LEVELS[idx], { keepOpen: true });
+    const levels = activeThinkLevels();
+    const idx = Math.max(0, Math.min(levels.length - 1, Number(e.target.value) || 0));
+    changeThinking(levels[idx], { keepOpen: true });
   });
 
   // 输入框：右键菜单（复制 / 粘贴 / 剪切 / 全选）
