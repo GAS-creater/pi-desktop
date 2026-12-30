@@ -207,20 +207,19 @@
                   <div class="mp-list" id="mpModelList" role="listbox" aria-label="模型"></div>
                 </div>
                 <div class="mp-sep"></div>
-                <div class="mp-think" id="mpThink" data-level="2">
+                <div class="mp-think" id="mpThink" data-level="0">
                   <div class="mp-think-head">
                     <span class="mp-title">思考强度</span>
-                    <span class="mp-think-val" id="mpThinkVal">medium</span>
+                    <span class="mp-think-val" id="mpThinkVal">off</span>
                   </div>
                   <div class="mp-slider">
                     <div class="mp-track" aria-hidden="true">
                       <div class="mp-fill" id="mpThinkFill"></div>
                     </div>
-                    <div class="mp-ticks" id="mpThinkTicks" aria-hidden="true">
-                      <span class="mp-tick"></span><span class="mp-tick"></span><span class="mp-tick"></span><span class="mp-tick"></span><span class="mp-tick"></span>
-                    </div>
-                    <input type="range" id="mpThinkRange" class="mp-range" min="0" max="4" step="1" value="2" aria-label="思考强度">
+                    <div class="mp-ticks" id="mpThinkTicks" aria-hidden="true"></div>
+                    <input type="range" id="mpThinkRange" class="mp-range" min="0" max="4" step="1" value="0" aria-label="思考强度">
                   </div>
+                  <div class="mp-think-labels" id="mpThinkLabels"></div>
                 </div>
               </div>
             </div>

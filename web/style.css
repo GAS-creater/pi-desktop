@@ -783,7 +783,6 @@ button { cursor: pointer; }
 .mp-think[data-level="4"] { --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
 .mp-think[data-level="5"] { --think-color: color-mix(in srgb, var(--accent) 55%, #000); --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
 .mp-think[data-level="6"] { --think-color: color-mix(in srgb, var(--accent) 45%, #000); --think-text: color-mix(in srgb, var(--think-color) 78%, var(--text)); }
-.mp-think.mp-think-off { opacity: 0.72; }
 .mp-range:disabled { cursor: not-allowed; opacity: 0.35; }
 .mp-think-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .mp-think-head .mp-title { padding: 0; font-size: 12px; color: var(--text-dim); }
@@ -813,17 +812,32 @@ button { cursor: pointer; }
 .mp-ticks { position: absolute; inset: 0; pointer-events: none; }
 .mp-tick {
   position: absolute; top: 50%;
+  left: calc(12px + var(--f, 0) * (100% - 24px)); /* 与旋钮行程对齐：旋钮宽 24px，中心从 12px 走到右边 12px */
   width: 4px; height: 4px; border-radius: 50%;
   transform: translate(-50%, -50%);
   background: color-mix(in srgb, var(--text) 35%, transparent);
   transition: background .16s, opacity .16s;
 }
 .mp-tick[data-hit="1"] { background: color-mix(in srgb, var(--text) 72%, transparent); }
-.mp-tick:nth-child(1) { left: calc(12px + 0 * (100% - 24px)); }
-.mp-tick:nth-child(2) { left: calc(12px + .25 * (100% - 24px)); }
-.mp-tick:nth-child(3) { left: calc(12px + .5 * (100% - 24px)); }
-.mp-tick:nth-child(4) { left: calc(12px + .75 * (100% - 24px)); }
-.mp-tick:nth-child(5) { left: calc(12px + 1 * (100% - 24px)); }
+/* 刻度下方的档位名：点名字直接切档，不用拖 */
+.mp-think-labels {
+  position: relative; height: 14px; margin: 3px 0 0;
+  font-size: 9.5px; line-height: 14px;
+}
+.mp-tlabel {
+  position: absolute;
+  left: calc(12px + var(--f, 0) * (100% - 24px));
+  transform: translateX(-50%);
+  color: var(--text-faint);
+  cursor: pointer; white-space: nowrap;
+  transition: color .15s;
+  letter-spacing: .01em;
+}
+.mp-tlabel:hover { color: var(--text-dim); }
+.mp-tlabel.on { color: var(--think-text, var(--text-dim)); font-weight: 650; }
+.mp-think.mp-think-off .mp-slider,
+.mp-think.mp-think-off .mp-think-labels { visibility: hidden; height: 0; margin: 0; overflow: hidden; }
+.mp-think.mp-think-off { opacity: 1; padding-bottom: 10px; }
 .mp-think .mp-range {
   position: absolute; inset: 0; z-index: 2;
   -webkit-appearance: none; appearance: none;
@@ -848,6 +862,9 @@ button { cursor: pointer; }
 }
 .mp-think .mp-range:focus-visible::-webkit-slider-thumb {
   box-shadow: 0 0 0 3px var(--accent-soft), 0 2px 7px rgba(0, 0, 0, .28);
+}
+.mp-think .mp-range:hover::-webkit-slider-thumb {
+  box-shadow: 0 3px 9px rgba(0, 0, 0, .32), 0 0 0 1px rgba(0, 0, 0, .06);
 }
 .mp-think .mp-range::-moz-range-track { height: 26px; background: transparent; border: 0; }
 .mp-think .mp-range::-moz-range-thumb {

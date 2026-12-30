@@ -6115,32 +6115,71 @@ function renderModelPicker() {
   updateThinkSliderView(th);
 }
 
+// 档位含义只放在悬停 title 里，不占卡片版面
+const THINK_HINTS = {
+  off: "不思考，直接回答——适合纯机械操作",
+  minimal: "极少思考，接近关闭",
+  low: "少量思考——日常编码够用，快且省",
+  medium: "适度思考，速度与深度折中",
+  high: "深入思考——复杂调试、多文件联动",
+  xhigh: "超深思考，接近上限",
+  max: "极限推理——留给最难的题",
+};
+const THINK_SHORT = { minimal: "min", medium: "med", xhigh: "xhi" };
+
 function updateThinkSliderView(level = S.thinking || "medium") {
   const range = $("mpThinkRange");
   const wrap = $("mpThink");
   if (!range || !wrap) return;
   const levels = activeThinkLevels();
-  // 刻度与滑杆上限跟随模型档位数量重建
-  const ticks = $("mpThinkTicks");
-  if (ticks && ticks.children.length !== levels.length) {
-    ticks.innerHTML = levels.map(() => '<span class="mp-tick"></span>').join("");
-  }
-  range.max = String(Math.max(0, levels.length - 1));
-  let idx = levels.indexOf(level);
-  if (idx < 0) idx = Math.min(Math.max(0, THINK_ORDER.indexOf(level)), levels.length - 1);
-  const cur = levels[idx] || level;
-  range.value = String(idx);
-  wrap.style.setProperty("--pct", String(idx / Math.max(1, levels.length - 1)));
-  range.setAttribute("aria-valuetext", cur);
-  wrap.dataset.level = String(idx);
   const noThink = levels.length === 1 && levels[0] === "off"; // pi 约定：不支持思考的模型只返回 ["off"]
+  const n = levels.length;
+
+  let idx = levels.indexOf(level);
+  if (idx < 0) idx = Math.min(Math.max(0, THINK_ORDER.indexOf(level)), n - 1);
+  const cur = levels[idx] || level;
+  const frac = (i) => String(n > 1 ? i / (n - 1) : 0);
+
+  range.max = String(Math.max(0, n - 1));
+  range.value = String(idx);
   range.disabled = noThink;
+  range.setAttribute("aria-valuetext", noThink ? "不支持" : cur);
+  wrap.style.setProperty("--pct", frac(idx));
+  wrap.dataset.level = String(idx);
   wrap.classList.toggle("mp-think-off", noThink);
-  const val = $("mpThinkVal");
-  if (val) val.textContent = noThink ? "不支持" : cur;
-  wrap.querySelectorAll(".mp-tick").forEach((tick, i) => {
+
+  // 刻度点 + 档位名：按档位数量重建（签名变化才重建，避免每帧动 DOM）
+  const ticks = $("mpThinkTicks");
+  const labels = $("mpThinkLabels");
+  const sig = levels.join(",");
+  if (ticks && labels && ticks.dataset.sig !== sig) {
+    ticks.dataset.sig = sig;
+    ticks.innerHTML = "";
+    labels.innerHTML = "";
+    const abbr = n > 5; // 7 档时用缩写防挤压
+    levels.forEach((l, i) => {
+      const t = document.createElement("span");
+      t.className = "mp-tick";
+      t.style.setProperty("--f", frac(i));
+      ticks.appendChild(t);
+      const b = document.createElement("span");
+      b.className = "mp-tlabel";
+      b.style.setProperty("--f", frac(i));
+      b.textContent = abbr ? (THINK_SHORT[l] || l) : l;
+      b.title = `${l} · ${THINK_HINTS[l] || ""}`;
+      b.onclick = () => { if (!range.disabled) changeThinking(l, { keepOpen: true }); };
+      labels.appendChild(b);
+    });
+  }
+  if (ticks) ticks.querySelectorAll(".mp-tick").forEach((tick, i) => {
     tick.dataset.hit = idx > 0 && i <= idx ? "1" : "0";
   });
+  if (labels) labels.querySelectorAll(".mp-tlabel").forEach((b, i) => {
+    b.classList.toggle("on", i === idx);
+  });
+
+  const val = $("mpThinkVal");
+  if (val) val.textContent = noThink ? "不支持" : cur;
 }
 
 function openModelPicker() {
