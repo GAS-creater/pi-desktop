@@ -31,7 +31,7 @@ import { watch } from "node:fs";
 import { APP_VERSION } from "./version.js";
 import { PROVIDER_PRESETS, providerPreset, brandOf, brandLabelOf, brandList } from "./model-presets.js";
 import { readJsonFile, writeJsonAtomic } from "./jsonio.js";
-import { modelsFile, authFile, readAuthJson, mergeModelsProviders, writeProviderAuth, removeProviderKey, listProviders, validProviderId, maskApiKey as maskKey } from "./model-store.js";
+import { modelsFile, authFile, readAuthJson, readModelsJson, providerApiKey, mergeModelsProviders, removeModelsProvider, removeModelsFromProvider, writeProviderAuth, removeProviderKey, listProviders, validProviderId, buildModelCatalog, maskApiKey as maskKey } from "./model-store.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(__dirname, "..", "web");
@@ -160,6 +160,8 @@ let pi = createPi(CWD);
 let lastState = null;
 let lastModels = null;
 let lastCommands = null;
+let remoteModelState = {};   // provider -> 最近一次远端 /models 探测结果
+let pendingModelReload = false; // 有活跃任务时暂缓的模型配置重载
 let piStarting = true;
 
 // ---- pi 生命周期 / 自愈状态 ----
@@ -767,6 +769,7 @@ async function recoverPi(reason, opts = {}) {
     recovering = false;
     recoverReason = null;
     piStarting = false;
+    pendingModelReload = false;
     lastRecoveredAt = Date.now();
     if (stallReload) {
       noteStall("reloaded", { reason: "stall", restarts: piRestarts });
@@ -792,6 +795,252 @@ async function recoverPi(reason, opts = {}) {
     if (!stoppingAll) scheduleCrashRecovery(reason);
     return { ok: false, error: lastPiError };
   }
+}
+
+/** 当前是否有活跃任务/生成中（模型配置变更重载前检查） */
+function modelChangeBlocked() {
+  try {
+    if (isBusy()) return true;
+    if (promptPendingSince > 0) return true;
+    if (lastState?.isStreaming) return true;
+  } catch {}
+  return false;
+}
+
+/** 模型配置变更后重载 pi（等正在进行的重启结束；busy 时暂缓并返回 pending） */
+async function reloadPiForModelChange({ force = false } = {}) {
+  if (recovering) {
+    for (let i = 0; i < 50 && recovering; i++) await new Promise((r) => setTimeout(r, 200));
+    if (recovering) return { ok: false, error: "pi 正在重启中，请稍后重试" };
+  }
+  if (!force && modelChangeBlocked()) {
+    pendingModelReload = true;
+    return { ok: false, busy: true, pending: true, error: "当前有任务正在运行，模型配置将在任务结束后生效" };
+  }
+  pendingModelReload = false;
+  return recoverPi("model", {});
+}
+
+/** 活跃任务结束后自动应用暂缓的模型配置重载（避免打断流式回答） */
+function maybeApplyPendingModelReload() {
+  if (!pendingModelReload || recovering || stoppingAll || !pi.alive || modelChangeBlocked()) return;
+  pendingModelReload = false;
+  recoverPi("model", {}).then(async (r) => {
+    if (r && r.ok) await refreshAvailableModels();
+  }).catch(() => {});
+}
+setInterval(maybeApplyPendingModelReload, 1500).unref?.();
+
+/** 拉取 pi 可用模型并刷新快照缓存 */
+async function refreshAvailableModels() {
+  if (!pi.alive) return [];
+  try {
+    const raw = await pi.getModels();
+    const list = Array.isArray(raw) ? raw : (raw?.models || []);
+    lastModels = list;
+    return list;
+  } catch { return []; }
+}
+
+async function ensureModelsLoaded() {
+  if (pi.alive && (!lastModels || !Array.isArray(lastModels))) await refreshAvailableModels();
+  return Array.isArray(lastModels) ? lastModels : [];
+}
+
+/** 过滤掉远端 /models 已确认下线的模型（目录和快照都一致隐藏） */
+function visibleAvailableModels(list) {
+  const arr = Array.isArray(list) ? list : (Array.isArray(list?.models) ? list.models : []);
+  const offlineByProv = new Map();
+  for (const [pid, st] of Object.entries(remoteModelState || {})) {
+    if (st && Array.isArray(st.offline) && st.offline.length) offlineByProv.set(pid, new Set(st.offline.map(String)));
+  }
+  if (!offlineByProv.size) return arr;
+  return arr.filter((m) => {
+    if (!m || !m.provider || !m.id) return true;
+    const set = offlineByProv.get(String(m.provider));
+    return !(set && set.has(String(m.id)));
+  });
+}
+
+/** 组装后端统一的模型目录（品牌 → 槽位 → 模型） */
+function currentModelCatalog() {
+  const cur = lastState?.model?.provider || config.getSettings()?.model?.provider || "";
+  const available = Array.isArray(lastModels) ? lastModels : (Array.isArray(lastModels?.models) ? lastModels.models : []);
+  return buildModelCatalog({ available, remoteState: remoteModelState, currentProvider: cur });
+}
+
+function conservativeModel(id, name = "") {
+  return {
+    id: String(id),
+    name: String(name || id),
+    reasoning: false,
+    input: ["text"],
+    contextWindow: 128000,
+    maxTokens: 16384,
+  };
+}
+
+const SIX_MONTHS_MS = 183 * 24 * 60 * 60 * 1000;
+
+/** 解析远端模型上线时间（秒/毫秒/ISO 字符串） */
+function parseModelCreated(v) {
+  if (v == null || v === "") return 0;
+  if (typeof v === "number" && Number.isFinite(v)) return v > 1e12 ? v : v * 1000;
+  if (typeof v === "string") {
+    const str = v.trim();
+    if (!str) return 0;
+    if (/^\d+$/.test(str)) {
+      const n = Number(str);
+      return n > 1e12 ? n : n * 1000;
+    }
+    const t = Date.parse(str);
+    if (Number.isFinite(t)) return t;
+  }
+  return 0;
+}
+
+/** 没有 created 元数据时，从模型 ID 里的日期（如 2024-05-13 / 20240513）粗略判断上线时间 */
+function guessCreatedFromId(id) {
+  const m = String(id || "").match(/(?:^|[-_])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})(?:$|[-_])/);
+  if (!m) return 0;
+  const y = Number(m[1]), mo = Number(m[2]), day = Number(m[3]);
+  if (mo < 1 || mo > 12 || day < 1 || day > 31) return 0;
+  const t = Date.UTC(y, mo - 1, day);
+  return Number.isFinite(t) ? t : 0;
+}
+
+/** 远端探测结果里筛出“本地没有且上线未超过 6 个月”的新模型，按上线时间倒序 */
+function freshDiscoveredFromProbe(chk, localIds = new Set()) {
+  const meta = chk && typeof chk.modelMeta === "object" ? chk.modelMeta : {};
+  const cutoff = Date.now() - SIX_MONTHS_MS;
+  const out = [];
+  for (const rawId of Array.isArray(chk?.models) ? chk.models : []) {
+    const id = String(rawId || "").trim();
+    if (!id || localIds.has(id)) continue;
+    const m = meta[id] || {};
+    const created = parseModelCreated(m.created) || guessCreatedFromId(id);
+    if (created && created < cutoff) continue; // 不显示 6 个月前上线的旧模型
+    out.push({ id, name: m.name || id, created: created || 0 });
+  }
+  out.sort((a, b) => (Number(b.created) || 0) - (Number(a.created) || 0) || a.id.localeCompare(b.id));
+  return out;
+}
+
+/** 用探测结果更新某个槽位的远端发现/下线状态（不落盘；下线模型不展示） */
+function updateRemoteStateFromProbe(provider, chk, available, { autoAdded = [] } = {}) {
+  const now = Date.now();
+  const prev = remoteModelState[provider] || {};
+  if (!chk || !chk.ok) {
+    remoteModelState[provider] = {
+      ...prev, checkedAt: now, ok: false,
+      error: (chk && chk.error) || "探测失败",
+      discovered: [], offline: [],
+    };
+    return;
+  }
+  const remoteIds = [...new Set((chk.models || []).map((x) => String(x)).filter(Boolean))];
+  const localIds = new Set((Array.isArray(available) ? available : [])
+    .filter((m) => m && m.provider === provider && m.id)
+    .map((m) => String(m.id)));
+  const discovered = freshDiscoveredFromProbe(chk, localIds);
+  const offline = remoteIds.length ? [...localIds].filter((id) => !remoteIds.includes(id)) : [];
+  remoteModelState[provider] = {
+    ...prev, checkedAt: now, ok: true, error: "",
+    remoteIds,
+    discovered,
+    offline,
+    autoAdded: [...new Set([...(prev.autoAdded || []), ...autoAdded.map(String)])],
+  };
+}
+
+/** 把远端发现的新模型写入 models.json（内置槽位只写 models；自定义/needsModels 槽位带 baseUrl/api） */
+function mergeDiscoveredModelIds(provider, ids, slot, displayNames = {}) {
+  const clean = [...new Set((ids || []).map((x) => String(x || "").trim()).filter(Boolean))].slice(0, 60);
+  if (!clean.length) return null;
+  const preset = providerPreset(provider);
+  const builtin = !!(slot?.builtin ?? preset?.builtin);
+  const needsModels = !!(slot?.needsModels ?? preset?.needsModels);
+  const models = clean.map((id) => conservativeModel(id, displayNames[id] || ""));
+  const fragment = { models };
+  if (!builtin || needsModels) {
+    const baseUrl = slot?.baseUrl || preset?.baseUrl || readModelsJson().providers?.[provider]?.baseUrl || "";
+    if (baseUrl) fragment.baseUrl = baseUrl;
+    fragment.api = slot?.api || preset?.api || "openai-completions";
+  }
+  return mergeModelsProviders({ [provider]: fragment });
+}
+
+/** 刷新模型目录：清缓存重拉 pi；对已配置槽位探测远端 /models，记录发现/下线，不自动删模型 */
+async function refreshModelsWithProbe() {
+  lastModels = null;
+  let available = await refreshAvailableModels();
+  const slots = listProviders();
+  const modelsRoot = readModelsJson();
+  const jobs = [];
+  for (const slot of slots) {
+    if (!slot.hasKey) continue;
+    const key = providerApiKey(slot.id);
+    const baseUrl = slot.baseUrl || modelsRoot.providers?.[slot.id]?.baseUrl || providerPreset(slot.id)?.baseUrl || "";
+    if (!key || !baseUrl) continue;
+    jobs.push((async () => {
+      const chk = await probeProviderConnection(slot.id, baseUrl, key);
+      return { slot, chk };
+    })());
+  }
+  const results = await Promise.all(jobs);
+  const autoAddedProviders = [];
+  const offlineRemovedProviders = [];
+  for (const { slot, chk } of results) {
+    const pid = slot.id;
+    if (!chk.ok) {
+      const prev = remoteModelState[pid] || {};
+      remoteModelState[pid] = { ...prev, checkedAt: Date.now(), ok: false, error: chk.error || "探测失败", discovered: [], offline: [] };
+      continue;
+    }
+    const localIds = new Set(available.filter((m) => m && m.provider === pid && m.id).map((m) => String(m.id)));
+    const remoteIds = [...new Set((chk.models || []).map(String).filter(Boolean))];
+    const discovered = freshDiscoveredFromProbe(chk, localIds);
+    const offline = remoteIds.length ? [...localIds].filter((id) => !remoteIds.includes(id)) : [];
+    const customLike = !slot.builtin || slot.needsModels;
+    let autoAdded = [];
+    let remainingDiscovered = discovered;
+    if (customLike && discovered.length) {
+      try {
+        const picked = discovered.slice(0, 60);
+        const ids = picked.map((d) => d.id);
+        const names = Object.fromEntries(picked.map((d) => [d.id, d.name]));
+        const mr = mergeDiscoveredModelIds(pid, ids, slot, names);
+        if (mr) {
+          autoAdded = ids;
+          autoAddedProviders.push(pid);
+          remainingDiscovered = discovered.filter((d) => !ids.includes(d.id));
+        }
+      } catch {}
+    }
+    // 远端下线的本地模型直接下掉：models.json 里有就从本地清单删掉；内置目录里的由 remoteState 过滤
+    if (offline.length) {
+      try {
+        const rem = removeModelsFromProvider(pid, offline);
+        if (rem.removed) offlineRemovedProviders.push(pid);
+      } catch {}
+    }
+    remoteModelState[pid] = {
+      ...(remoteModelState[pid] || {}),
+      checkedAt: Date.now(), ok: true, error: "", remoteIds,
+      discovered: remainingDiscovered, offline,
+      autoAdded: [...new Set([...(remoteModelState[pid]?.autoAdded || []), ...autoAdded])],
+    };
+  }
+  // 清理已不存在槽位的远端状态
+  for (const pid of Object.keys(remoteModelState)) {
+    if (!slots.some((s) => s.id === pid)) delete remoteModelState[pid];
+  }
+  let rr = null;
+  if (autoAddedProviders.length || offlineRemovedProviders.length) {
+    rr = await reloadPiForModelChange();
+    if (rr.ok) available = await refreshAvailableModels();
+  }
+  return { autoAddedProviders, offlineRemovedProviders, reload: rr };
 }
 
 /** 切换工作区：用新的 cwd 重启 pi 子进程（旧的 run 会被标记 interrupted） */
@@ -890,7 +1139,7 @@ async function snapshot() {
     try { state = await pi.getState(); lastState = state; } catch {}
     if (state?.sessionFile) activeSessionPath = state.sessionFile;
     if (state?.model?.provider) { try { syncBalanceForModel(state.model.provider, state.model.id || ""); } catch {} }
-    if (!lastModels) { try { lastModels = await pi.getModels(); } catch {} }
+    if (!lastModels || !Array.isArray(lastModels)) { try { await refreshAvailableModels(); } catch {} }
     if (!lastCommands) { try { lastCommands = await pi.getCommands(); } catch {} }
   }
   return {
@@ -898,7 +1147,7 @@ async function snapshot() {
     alive: pi.alive,
     starting: piStarting,
     state,
-    models: lastModels,
+    models: visibleAvailableModels(lastModels),
     commands: lastCommands,
     pet: {
       state: pet.petState(),
@@ -1317,7 +1566,13 @@ function syncBalanceForModel(provider, modelId, force = false) {
   try {
     if (!provider) return null;
     const sig = `${provider}::${modelId || ""}`;
-    if (!force && sig === lastBalanceSig) return null;
+    if (!force && sig === lastBalanceSig) {
+      // 不能只信内存签名：balance.json 可能被其它实例/手动修改，文件里 piAuto 不对就重新同步
+      try {
+        const cfg = pet.getBalanceConfig();
+        if (cfg?.piAuto && cfg.piAuto.provider === provider && cfg.piAuto.modelId === (modelId || "")) return null;
+      } catch {}
+    }
     lastBalanceSig = sig;
     return pet.syncPiBalance(provider || "", modelId || "");
   } catch { return null; }
@@ -1329,7 +1584,16 @@ function currentPiModel() {
 
 app.get("/api/models/providers", (_req, res) => {
   try {
-    res.json({ ok: true, providers: listProviders(), brands: brandList() });
+    res.json({ ok: true, providers: listProviders(), brands: brandList(), pendingRestart: pendingModelReload });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// v1.4.6: 后端统一模型目录（品牌 → 凭据槽 → 模型，含来源标注）
+app.get("/api/models/catalog", async (_req, res) => {
+  try {
+    await ensureModelsLoaded();
+    const catalog = currentModelCatalog();
+    res.json({ ok: true, ...catalog, pendingRestart: pendingModelReload });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1342,7 +1606,7 @@ async function probeProviderConnection(provider, baseUrl, apiKey) {
   if (provider === "anthropic" || base.includes("anthropic.com")) {
     headers["x-api-key"] = apiKey;
     headers["anthropic-version"] = "2023-06-01";
-  } else if (provider === "gemini" || base.includes("generativelanguage.googleapis.com")) {
+  } else if (provider === "google" || provider === "gemini" || base.includes("generativelanguage.googleapis.com")) {
     url += `?key=${encodeURIComponent(apiKey)}`;
   } else {
     headers["Authorization"] = `Bearer ${apiKey}`;
@@ -1360,13 +1624,28 @@ async function probeProviderConnection(provider, baseUrl, apiKey) {
   clearTimeout(timer);
   if (r.status === 401 || r.status === 403) return { ok: false, status: r.status, error: `API Key 无效或无权限（HTTP ${r.status}）` };
   if (!r.ok) return { ok: false, status: r.status, error: `接口返回 HTTP ${r.status}（可继续保存，可能只是 /models 路径差异）` };
-  let models = [];
+  let data;
   try {
-    const data = await r.json();
-    const arr = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
-    models = arr.map((m) => String(m?.id ?? m?.name ?? "")).filter(Boolean).slice(0, 20);
-  } catch {}
-  return { ok: true, models };
+    data = await r.json();
+  } catch {
+    return { ok: false, status: r.status, parseError: true, error: "接口返回不是 JSON（可继续保存，模型清单保留不变）" };
+  }
+  const arr = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+  const models = [];
+  const modelMeta = {};
+  const seen = new Set();
+  for (const item of arr) {
+    const id = String(item?.id ?? item?.name ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    if (models.length >= 200) break;
+    seen.add(id);
+    models.push(id);
+    const name = String(item?.name ?? item?.display_name ?? item?.displayName ?? "").trim();
+    const createdRaw = item?.created ?? item?.created_at ?? item?.createdAt ?? item?.release_date ?? item?.releaseDate ?? item?.released_at ?? item?.released;
+    const created = parseModelCreated(createdRaw) || guessCreatedFromId(id);
+    modelMeta[id] = { id, name: name || id, created };
+  }
+  return { ok: true, models, modelMeta };
 }
 
 // 测试连接（可选增强）：保存前用 key 调 /models 验证；不落盘任何配置
@@ -1385,7 +1664,7 @@ app.post("/api/models/providers/test", async (req, res) => {
   }
 });
 
-// N-01: 只填 API Key 添加内置供应商；或自定义 OpenAI 兼容端点（Base URL + Key + 模型 ID）
+// v1.4.6: 通用凭据槽保存（同一品牌可并存多套 Key；替换只改所选槽位的 provider id）
 app.post("/api/models/providers", async (req, res) => {
   try {
     const body = req.body || {};
@@ -1399,16 +1678,49 @@ app.post("/api/models/providers", async (req, res) => {
 
     const preset = providerPreset(provider);
     if (preset && preset.builtin) {
-      // 保存前验证 Key：明确 401/403 直接报错且不落盘；网络不可达等允许先保存
+      // 保存前验证 Key：明确 401/403 直接报错且不落盘；网络不可达等允许先保存并提示
       const chk = await probeProviderConnection(provider, preset.baseUrl, apiKey);
       if (chk.status === 401 || chk.status === 403) {
         return res.status(400).json({ error: chk.error });
       }
       const backup = writeProviderAuth(provider, apiKey);
+      // pi 内置目录里没有该槽位的模型目录（needsModels，如百炼）：尚无 models 时补一份，
+      // 优先用探测返回的模型 ID，失败再用 defaultModels 兜底。
+      let modelsBackup = "";
+      if (preset.needsModels) {
+        const root = readModelsJson();
+        const existing = Array.isArray(root.providers?.[provider]?.models) ? root.providers[provider].models.length : 0;
+        if (!existing) {
+          const probeIds = chk.ok && Array.isArray(chk.models) ? chk.models.slice(0, 40) : [];
+          const ids = [...new Set((probeIds.length ? probeIds : (preset.defaultModels || [])).filter(Boolean))];
+          if (ids.length) {
+            const mr = mergeModelsProviders({
+              [provider]: {
+                baseUrl: preset.baseUrl,
+                api: preset.api || "openai-completions",
+                models: ids.map((id) => conservativeModel(id)),
+              },
+            });
+            modelsBackup = mr.backup || "";
+          }
+        }
+      }
+      const rr = await reloadPiForModelChange();
+      let available = [];
+      if (rr.ok) {
+        available = await refreshAvailableModels();
+        updateRemoteStateFromProbe(provider, chk, available);
+      }
+      const modelCount = available.filter((m) => m.provider === provider).length;
       lastBalanceSig = "";
       const cm = currentPiModel();
       if (cm.provider) syncBalanceForModel(cm.provider, cm.id || "");
-      return res.json({ ok: true, provider, restartRequired: true, backup, authFile: authFile() });
+      return res.json({
+        ok: true, provider, restartRequired: !!rr.busy, restarted: !!rr.ok,
+        busy: !!rr.busy, pendingRestart: pendingModelReload,
+        modelCount, backup, modelsBackup, authFile: authFile(),
+        probeWarning: chk.ok ? "" : (chk.error || ""),
+      });
     }
 
     // 自定义 / OpenAI 兼容端点
@@ -1430,31 +1742,58 @@ app.post("/api/models/providers", async (req, res) => {
         [pid]: {
           baseUrl,
           api: "openai-completions",
-          models: ids.map((id) => ({ id, name: id })),
+          models: ids.map((id) => conservativeModel(id)),
         },
       },
     };
     const mr = mergeModelsProviders(fragment.providers);
     const backup = writeProviderAuth(pid, apiKey);
-    res.json({ ok: true, provider: pid, restartRequired: true, backup, models: mr.models, modelsFile: modelsFile() });
+    const rr = await reloadPiForModelChange();
+    let available = [];
+    if (rr.ok) {
+      available = await refreshAvailableModels();
+      updateRemoteStateFromProbe(pid, chk, available);
+    }
+    const modelCount = available.filter((m) => m.provider === pid).length;
+    res.json({
+      ok: true, provider: pid, restartRequired: !!rr.busy, restarted: !!rr.ok,
+      busy: !!rr.busy, pendingRestart: pendingModelReload,
+      modelCount, backup, models: mr.models, modelsFile: modelsFile(),
+      probeWarning: chk.ok ? "" : (chk.error || ""),
+    });
   } catch (e) {
     res.status(400).json({ error: `保存失败：${e.message}` });
   }
 });
 
-app.delete("/api/models/providers/:id", (req, res) => {
+app.delete("/api/models/providers/:id", async (req, res) => {
   try {
     const id = String(req.params.id || "").trim();
     if (!validProviderId(id)) return res.status(400).json({ error: "供应商 id 不合法" });
+    const cleanModels = req.body?.cleanModels === true || req.query.cleanModels === "1" || req.query.cleanModels === "true";
     const r = removeProviderKey(id);
     if (!r.removed) return res.json({ ok: true, provider: id, removed: false });
+    let modelsRemoved = false;
+    let modelsBackup = "";
+    if (cleanModels && readModelsJson().providers?.[id]) {
+      const mr = removeModelsProvider(id);
+      modelsRemoved = !!mr.removed;
+      modelsBackup = mr.backup || "";
+    }
+    delete remoteModelState[id];
+    const rr = await reloadPiForModelChange();
+    if (rr.ok) await refreshAvailableModels();
     lastBalanceSig = "";
     syncBalanceForModel(currentPiModel().provider || "", currentPiModel().id || "");
-    res.json({ ok: true, provider: id, removed: true, backup: r.backup, restartRequired: true });
+    res.json({
+      ok: true, provider: id, removed: true, backup: r.backup,
+      modelsRemoved, modelsBackup, restarted: !!rr.ok,
+      busy: !!rr.busy, pendingRestart: pendingModelReload, restartRequired: !!rr.busy,
+    });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-app.post("/api/models/import", (req, res) => {
+app.post("/api/models/import", async (req, res) => {
   try {
     const raw = req.body?.data ?? req.body;
     const obj = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -1462,10 +1801,85 @@ app.post("/api/models/import", (req, res) => {
       : (obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null);
     if (!providers) return res.status(400).json({ error: "JSON 里没有 providers" });
     const r = mergeModelsProviders(providers);
-    res.json({ ok: true, providers: r.providers, models: r.models, backup: r.backup, note: "重启 pi 后生效" });
+    const rr = await reloadPiForModelChange();
+    if (rr.ok) await refreshAvailableModels();
+    res.json({
+      ok: true, providers: r.providers, models: r.models, backup: r.backup,
+      restarted: !!rr.ok, busy: !!rr.busy, pendingRestart: pendingModelReload,
+      note: rr.ok ? "已生效" : (rr.busy ? "配置已保存，当前任务结束后自动生效" : "请重启 pi 后生效"),
+    });
   } catch (e) {
     res.status(400).json({ error: `导入失败：${e.message}` });
   }
+});
+
+// v1.4.6: 手动刷新模型（清缓存重拉 pi + 对已配置槽位探测远端 /models；不自动删模型）
+app.post("/api/models/refresh", async (_req, res) => {
+  try {
+    const { autoAddedProviders, offlineRemovedProviders, reload: rr } = await refreshModelsWithProbe();
+    const catalog = currentModelCatalog();
+    res.json({
+      ok: true,
+      busy: !!(rr && rr.busy), pendingRestart: pendingModelReload, restarted: !!(rr && rr.ok),
+      autoAddedProviders,
+      offlineRemovedProviders: offlineRemovedProviders || [],
+      discovered: catalog.discovered,
+      offline: catalog.offline,
+      errors: catalog.errors,
+      catalog,
+      checkedAt: Date.now(),
+    });
+  } catch (e) { res.status(500).json({ error: `刷新模型失败：${e.message}` }); }
+});
+
+// v1.4.6: 强制/确认重载 pi（活跃任务时由用户确认后调用）
+app.post("/api/models/reload", async (req, res) => {
+  try {
+    const force = req.body?.force === true || req.query.force === "1" || req.query.force === "true";
+    const rr = await reloadPiForModelChange({ force });
+    if (rr.ok) await refreshAvailableModels();
+    res.json({
+      ok: !!rr.ok, busy: !!rr.busy, pendingRestart: pendingModelReload,
+      restarted: !!rr.ok, error: rr.error || "", catalog: currentModelCatalog(),
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// v1.4.6: 将远端发现的新模型手动加入本地 models.json（内置目录槽位不自动覆盖原有元数据）
+app.post("/api/models/catalog/add", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const provider = String(body.provider || "").trim();
+    if (!provider || !validProviderId(provider)) return res.status(400).json({ error: "供应商 id 不合法" });
+    let ids = [];
+    if (Array.isArray(body.modelIds)) ids = body.modelIds;
+    else if (Array.isArray(body.models)) ids = body.models.map((m) => (m && typeof m === "object" ? (m.id || m.name) : m));
+    else if (body.modelId) ids = [body.modelId];
+    if (typeof ids === "string") ids = [ids];
+    ids = [...new Set(ids.map((x) => String(x ?? "").trim()).filter(Boolean))];
+    if (!ids.length) return res.status(400).json({ error: "缺少要加入的模型 ID" });
+    if (ids.length > 40) return res.status(400).json({ error: "一次最多加入 40 个模型" });
+    const slots = listProviders();
+    const slot = slots.find((s) => s.id === provider) || { id: provider, builtin: false, baseUrl: readModelsJson().providers?.[provider]?.baseUrl || "", api: readModelsJson().providers?.[provider]?.api || "openai-completions" };
+    if (!slot.builtin && !readModelsJson().providers?.[provider] && !providerPreset(provider)) {
+      return res.status(400).json({ error: "未知槽位，无法写入模型配置" });
+    }
+    const mr = mergeDiscoveredModelIds(provider, ids, slot);
+    if (!mr) return res.status(400).json({ error: "没有可写入的模型" });
+    const prev = remoteModelState[provider] || {};
+    remoteModelState[provider] = {
+      ...prev,
+      discovered: (prev.discovered || []).filter((d) => !ids.includes(String(typeof d === "object" ? d.id : d))),
+      autoAdded: [...new Set([...(prev.autoAdded || []), ...ids])],
+    };
+    const rr = await reloadPiForModelChange();
+    if (rr.ok) await refreshAvailableModels();
+    res.json({
+      ok: true, provider, added: ids, models: mr.models, backup: mr.backup,
+      restarted: !!rr.ok, busy: !!rr.busy, pendingRestart: pendingModelReload,
+      catalog: currentModelCatalog(),
+    });
+  } catch (e) { res.status(400).json({ error: `加入模型失败：${e.message}` }); }
 });
 
 app.post("/api/thinking", async (req, res) => {

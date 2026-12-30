@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, r
 import { join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import sharp from "sharp";
-import { providerPreset, brandLabelOf } from "./model-presets.js";
+import { providerPreset, brandOf, brandLabelOf, brandEnglishName } from "./model-presets.js";
 import { readJsonFile, writeJsonAtomic } from "./jsonio.js";
 
 const IS_WSL = existsSync("/mnt/c/Windows");
@@ -486,9 +486,21 @@ function sanitizeBalanceProvider(p, i = 0) {
 function readBalanceRaw() {
   try {
     const parsed = JSON.parse(readFileSync(balanceFile, "utf8").replace(/^\uFEFF/, ""));
-    if (parsed && typeof parsed === "object" && Array.isArray(parsed.providers)) return parsed;
+    if (parsed && typeof parsed === "object") {
+      if (!Array.isArray(parsed.providers)) parsed.providers = [];
+      if (!Array.isArray(parsed.manualProviders)) parsed.manualProviders = parsed.providers.filter((p) => p && p._auto !== "pi");
+      return parsed;
+    }
   } catch {}
-  return { providers: [] };
+  return { providers: [], manualProviders: [] };
+}
+
+/** 手动配置的余额供应商（followPi 开启时不再混在 providers 里误导桌宠） */
+function manualProvidersOf(raw) {
+  const list = raw && Array.isArray(raw.manualProviders)
+    ? raw.manualProviders
+    : (raw && Array.isArray(raw.providers) ? raw.providers : []);
+  return list.filter((p) => p && p._auto !== "pi");
 }
 
 const AUTH_FILE = () => process.env.PI_AUTH_FILE || join(homedir(), ".pi", "agent", "auth.json");
@@ -520,7 +532,7 @@ export function buildAutoBalance(provider, modelId = "") {
   if (!preset.balance) return { entry: null, reason: "unsupported" };
   const key = readProviderApiKey(pid);
   const b = preset.balance;
-  const name = b.name || preset.brandLabel || preset.label || pid;
+  const name = brandEnglishName(pid) || b.name || preset.brand || preset.label || pid;
   const entry = { name, type: b.type === "json" ? "json" : "deepseek", disabled: !key, apiKey: key, _auto: "pi" };
   if (entry.type === "json") {
     entry.url = b.url;
@@ -548,21 +560,23 @@ export function buildAutoBalance(provider, modelId = "") {
 /** 把 pi 当前模型的余额同步进 balance.json（保留用户手动配置的条目） */
 export function syncPiBalance(provider, modelId = "") {
   const raw = readBalanceRaw();
-  const manual = (raw.providers || []).filter((p) => p && p._auto !== "pi");
+  const manual = manualProvidersOf(raw);
   const followPi = raw.followPi !== false;
   let { entry, meta } = buildAutoBalance(provider, modelId);
   if (!meta) {
     const pid = String(provider || "");
     meta = {
-      provider: pid, modelId: modelId || "", name: brandLabelOf(pid) || pid || "未配置模型",
-      supported: false, hasApiKey: false, apiKeyMasked: "",
-      note: pid ? "该供应商暂不支持自动查余额，可在下方手动添加" : "pi 尚未选择模型",
+      provider: pid, modelId: modelId || "", name: brandEnglishName(pid) || brandLabelOf(pid) || pid || "未配置模型",
+      brand: brandOf(pid) || pid, supported: false, hasApiKey: false, apiKeyMasked: "",
+      note: pid ? "该模型品牌暂不支持自动查余额" : "pi 尚未选择模型",
     };
   }
-  const providers = entry && followPi ? [entry, ...manual] : manual;
+  // providers 只放当前生效条目（自动或关闭跟随后的手动）；手动配置单独存 manualProviders
+  const providers = followPi ? (entry ? [entry] : []) : manual;
   const out = {
     ...raw,
     followPi,
+    manualProviders: manual,
     piAuto: { ...meta, updatedAt: Date.now(), entry: entry || null },
     providers,
   };
@@ -577,11 +591,12 @@ export function syncPiBalance(provider, modelId = "") {
 export function setBalanceFollowPi(followPi) {
   const raw = readBalanceRaw();
   const flag = !!followPi;
-  const autoEntry = (raw.providers || []).find((p) => p && p._auto === "pi")
-    || (raw.piAuto && raw.piAuto.entry && typeof raw.piAuto.entry === "object" ? raw.piAuto.entry : null);
-  const manual = (raw.providers || []).filter((p) => p && p._auto !== "pi");
-  const providers = flag && autoEntry ? [autoEntry, ...manual] : manual;
-  const out = { ...raw, followPi: flag, providers };
+  const autoEntry = (raw.piAuto && raw.piAuto.entry && typeof raw.piAuto.entry === "object" ? raw.piAuto.entry : null)
+    || (raw.providers || []).find((p) => p && p._auto === "pi")
+    || null;
+  const manual = manualProvidersOf(raw);
+  const providers = flag ? (autoEntry ? [autoEntry] : []) : manual;
+  const out = { ...raw, followPi: flag, manualProviders: manual, providers };
   try {
     mkdirSync(SHARED_DIR_WSL, { recursive: true });
     writeJsonAtomic(balanceFile, out, { backup: false, mode: 0o600 });
@@ -605,7 +620,7 @@ export function getBalanceConfig() {
       apiKeyMasked: autoInfo.apiKeyMasked || "",
       note: autoInfo.note || "",
     } : null,
-    providers: raw.providers.filter((p) => p && p._auto !== "pi").map((p, i) => sanitizeBalanceProvider(p, i)),
+    providers: manualProvidersOf(raw).map((p, i) => sanitizeBalanceProvider(p, i)),
   };
 }
 
@@ -613,7 +628,7 @@ export function saveBalanceConfig(providers, opts = {}) {
   if (!Array.isArray(providers)) throw new Error("providers 必须是数组");
   if (providers.length > 20) throw new Error("供应商最多 20 个");
   const oldRaw = readBalanceRaw();
-  const oldList = oldRaw.providers || [];
+  const oldList = manualProvidersOf(oldRaw);
   const nextProviders = [];
   const httpUrl = /^https?:\/\//i;
   providers.forEach((p, i) => {
@@ -655,9 +670,11 @@ export function saveBalanceConfig(providers, opts = {}) {
       nextProviders.push({ name, type: "deepseek", disabled: !!p.disabled, apiKey, baseUrl });
     }
   });
-  const oldAuto = (oldRaw.providers || []).filter((p) => p && p._auto === "pi");
+  const oldAuto = (oldRaw.piAuto && oldRaw.piAuto.entry && typeof oldRaw.piAuto.entry === "object" ? oldRaw.piAuto.entry : null)
+    || (oldRaw.providers || []).find((p) => p && p._auto === "pi")
+    || null;
   const followPi = opts.followPi === undefined ? oldRaw.followPi !== false : !!opts.followPi;
-  const out = { ...oldRaw, followPi, providers: followPi ? [...oldAuto, ...nextProviders] : nextProviders };
+  const out = { ...oldRaw, followPi, manualProviders: nextProviders, providers: followPi ? (oldAuto ? [oldAuto] : []) : nextProviders };
   mkdirSync(SHARED_DIR_WSL, { recursive: true });
   writeJsonAtomic(balanceFile, out, { backup: false, mode: 0o600 });
   return getBalanceConfig();

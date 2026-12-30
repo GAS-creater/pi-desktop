@@ -1520,6 +1520,7 @@ $form.add_FormClosed({
 Log "启动 pet 客户端 v1.4.0 (InstanceId=$InstanceId, ParentPid=$ParentPid, StateDir=$StateDir, ResourceDir=$ResourceDir, 注视半径=$($script:gazeRadius)px, 速度=$($script:animSpeed)x, Origin=$script:origin)"
 $script:screenSig = Get-ScreenSignature
 if ($script:balReady) { Log "余额查询: 就绪 ($($script:balProviders.Count) 个供应商) 配置=$script:balConfigPath" }
+elseif ($script:balStatus -eq "unsupported") { Log "余额查询: $($script:balUnsupportedMsg)" }
 else { Log "余额查询: 未配置 -> 期望 $((Join-Path $StateDir 'balance.json')) (点宠物会提示)" }
 # 先抓一张窗口下方底图（此刻桌宠尚未显示, 抓到的就是纯桌面）,
 # 否则 pi 干活期间气泡几乎不断, 等不到空闲刷新窗口

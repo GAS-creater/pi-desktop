@@ -86,10 +86,10 @@
       <button id="railPet" class="rail-btn" type="button" title="桌宠设置" aria-label="桌宠设置">
         <span class="ico ico-cat" aria-hidden="true"></span>
       </button>
-      <button id="railSettings" class="rail-btn" type="button" title="设置" aria-label="设置"><span class="ico ico-settings" aria-hidden="true"></span></button>
       <button id="railTheme" class="rail-btn" type="button" title="切换深浅色" aria-label="切换深浅色">
         <span class="ico ico-sun" id="railThemeIco" aria-hidden="true"></span>
       </button>
+      <button id="railSettings" class="rail-btn" type="button" title="设置" aria-label="设置"><span class="ico ico-settings" aria-hidden="true"></span></button>
     </div>
   </aside>
 
@@ -524,10 +524,13 @@
           <div class="set-card">
             <div class="set-row">
               <div class="set-label">模型品牌</div>
-              <div class="set-ctrl set-btns">
+              <div class="set-ctrl">
                 <select class="mini-select wide" id="modelSelect2"></select>
-                <button class="btn ghost" id="modelAddKey" type="button" hidden>添加 Key</button>
               </div>
+            </div>
+            <div class="set-row" id="modelUnavailableRow" hidden>
+              <div class="set-label">当前模型</div>
+              <div class="set-ctrl"><span class="set-val model-warn" id="modelUnavailableHint"></span></div>
             </div>
             <div class="set-row">
               <div class="set-label">思考等级</div>
@@ -541,11 +544,22 @@
                 </select>
               </div>
             </div>
+            <div class="set-row">
+              <div class="set-label">模型清单</div>
+              <div class="set-ctrl set-btns">
+                <button class="btn ghost" id="modelRefresh" type="button">刷新模型</button>
+                <span class="set-val" id="modelRefreshMsg"></span>
+              </div>
+            </div>
           </div>
           <div class="set-card">
-            <div class="set-block-head">添加供应商</div>
+            <div class="set-block-head">添加凭据（同品牌可并存多套 Key）</div>
             <div class="set-row">
-              <div class="set-label">供应商</div>
+              <div class="set-label">品牌</div>
+              <div class="set-ctrl"><select class="mini-select wide" id="provBrandSelect"></select></div>
+            </div>
+            <div class="set-row" id="provSlotRow">
+              <div class="set-label">凭据槽位</div>
               <div class="set-ctrl"><select class="mini-select wide" id="provSelect"></select></div>
             </div>
             <div class="set-row" id="provCustomIdRow" hidden>
@@ -573,8 +587,22 @@
               </div>
             </div>
             <div class="set-block">
-              <div class="set-block-head">已配置 Key 的供应商</div>
+              <div class="set-block-head">已配置凭据</div>
               <div class="res-list" id="provList"></div>
+            </div>
+            <div class="set-block" id="modelDiscoveredBlock" hidden>
+              <div class="set-block-head">远端发现的新模型 <span class="set-val" id="modelDiscoveredInfo"></span></div>
+              <div class="disc-table">
+                <div class="disc-row disc-head">
+                  <span>模型</span><span>来源槽位</span><span>上线时间</span><span></span>
+                </div>
+                <div class="disc-body" id="modelDiscovered"></div>
+              </div>
+              <div class="disc-pager">
+                <button class="btn ghost" id="modelDiscoveredPrev" type="button">上一页</button>
+                <span class="set-val" id="modelDiscoveredPage"></span>
+                <button class="btn ghost" id="modelDiscoveredNext" type="button">下一页</button>
+              </div>
             </div>
           </div>
           <div class="set-card">

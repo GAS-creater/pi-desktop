@@ -3,7 +3,7 @@
 给 [pi](https://github.com/earendil-works/pi-coding-agent) 做的本地桌面工作台：**会话列表 + 聊天为主**，桌宠独立运行但由它开关和设置。
 
 > 仓库：<https://github.com/GAS-creater/pi-desktop>
-> 状态：v1.4.5 —— 安全与稳定性加固 / 模型配置补完 / 桌宠余额跟随当前模型 / 思考过程折叠
+> 状态：v1.4.6 —— 模型配置通用化 / 统一模型目录与刷新 / 桌宠余额同步修复 / 侧栏细节
 > 版本号规则：**按打包发布到 Windows 的次数递增，每次 +0.1**（v0.5 → v0.6 → v0.7…），不跟内部开发节奏跳号；
 > 用户说「热更新」时版本号仅象征性 +0.0.1（如 v0.6.1 → v0.6.2），其余打包仍按每次 +0.1；
 > 只在你明确强调“这次是重要更新”时才跳大版本
@@ -52,6 +52,17 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 2. **窗口壳不跑后端**。壳是纯 UI 宿主，后端可以独立存活（关窗口 ≠ 停服务）。好处是壳极轻，不用为个窗口装 150MB 的 Electron。
 
 ---
+
+## 已实现（v1.4.6）
+
+**v1.4.6 模型配置通用化 + 侧栏细节 + 桌宠余额同步**
+- 模型配置通用化：统一为「品牌 → 多凭据槽 → 模型」，预设覆盖 Qwen（阿里云百炼 + Token Plan 四变体）、Kimi 三槽、MiniMax / 智谱 ZAI / 小米 MiMo 多槽；同品牌多套 Key 可并存，支持按槽位替换/删除，保留未知字段且备份只留最近 3 份
+- 模型目录与刷新：新增后端统一接口 `GET /api/models/catalog`；设置页品牌与凭据槽两级下拉、已配置凭据列表；聊天模型选择器带来源标签；支持手动刷新模型，发现的新模型以分页表格展示（每页最多 10 个未添加模型、过滤 6 个月前上线的旧模型），远端已下线的模型直接下架
+- 忙碌保护与失效提示：活跃任务期间保存配置但不自动重启 pi，任务结束后自动重载或由用户确认立即重启；当前模型不可用时明确提示，不静默切换，保留会话与历史
+- 侧栏细节：折叠态图标栏调整为主题在上、设置在下并保持居中；展开态桌宠开关与主题开关右边缘对齐
+- 桌宠余额：修正切换模型后的同步策略（校验 `balance.json` 实际状态、手动条目与自动条目分离、`followPi` 不再回退手动条目）；品牌名只显示英文（如 `Qwen`、`Kimi`、`DeepSeek`）
+- 自动化测试：`node:test` 17 项全部通过
+- （Windows 安装包已同步：`release/pi-desktop-v1.4.6-win64.zip`；测试版包体仅保留 1 套主题 `theme1` 与 1 套桌宠皮肤 `xiaomi`，完整皮肤库可按需导入）
 
 ## 已实现（v1.4.5）
 
@@ -230,7 +241,7 @@ pi --mode rpc        # stdin/stdout 走 JSONL，40+ 命令 + 事件流
 
 Windows 免安装版（约 20MB，解压后双击 `app\pi-desktop.exe`，不需要 Python）：
 
-**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v1.4.5-win64.zip>**
+**<https://github.com/GAS-creater/pi-desktop/raw/main/release/pi-desktop-v1.4.6-win64.zip>**
 
 > 需要 WSL2 + Ubuntu 里装好 pi，以及 WebView2 Runtime（Win11 自带）。
 > 桌宠素材已随包提供；想用自己的皮肤放进 `D:\pi-project\pi-desktop\pet\skins\`。

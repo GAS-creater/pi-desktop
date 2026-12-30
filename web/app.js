@@ -70,6 +70,7 @@ const S = {
   models: [],
   model: null,
   thinking: null,
+  discoveredPage: 0,
   providers: [],
   brands: [],
   msgsEl: $("messages"),
@@ -5819,9 +5820,8 @@ function applySnapshot(s) {
 
   if (s.models) {
     const models = Array.isArray(s.models) ? s.models : (s.models.models || []);
-    if (models.length) S.models = models;
-    // 兼容旧后端（返回空 models 时不要清掉已有列表）
-    if (models.length || Array.isArray(s.models?.models)) S.models = models;
+    // 兼容旧后端（返回空 models 时不要清掉已有列表），并补上槽位/来源元数据
+    if (models.length || Array.isArray(s.models?.models)) S.models = enrichModelList(models);
   }
   renderSettingsModelSelect();
   renderModelPicker();
@@ -5831,31 +5831,36 @@ function applySnapshot(s) {
 // ---------------- 模型 / 思考：品牌分层（N-02） ----------------
 const THINK_LEVELS = ["off", "low", "medium", "high", "max"];
 
-const FALLBACK_BRANDS = [
-  [/^moonshotai(-cn)?$|^kimi-coding$/i, "Kimi", "Kimi"],
-  [/^minimax(-cn)?$/i, "MiniMax", "MiniMax"],
-  [/^zai(-coding-cn)?$/i, "ZAI", "智谱 ZAI"],
-  [/^qwen/i, "Qwen", "通义千问 Qwen"],
-  [/^deepseek/i, "DeepSeek", "DeepSeek"],
-  [/^openai/i, "OpenAI", "OpenAI"],
-  [/^anthropic/i, "Anthropic", "Anthropic"],
-  [/^gemini/i, "Gemini", "Gemini"],
-  [/^xai/i, "xAI", "xAI"],
-  [/^groq/i, "Groq", "Groq"],
-  [/^openrouter/i, "OpenRouter", "OpenRouter"],
-];
-
-function providerInfoOf(id) {
-  return (S.providers || []).find((p) => p.id === id) || null;
+/** 后端统一模型目录：品牌 → 槽位 → 模型（前端不再维护第二套品牌映射） */
+function catalogBrands() {
+  return Array.isArray(S.catalog?.brands) ? S.catalog.brands : [];
 }
 
-/** provider id → 品牌 id（与 server/model-presets.js 保持一致；未知回退 provider id） */
+function providerInfoOf(id) {
+  const pid = String(id || "").trim();
+  if (!pid) return null;
+  const fromBrands = (S.catalog?.brands || []);
+  for (const b of fromBrands) {
+    const s = (b.slots || []).find((x) => x.id === pid);
+    if (s) return s;
+  }
+  const byPrev = (S.providers || []).find((p) => p.id === pid);
+  if (byPrev) return byPrev;
+  for (const b of fromBrands) {
+    const m = (b.models || []).find((x) => x.provider === pid);
+    if (m) return { id: pid, brand: b.id, brandLabel: b.label, label: m.slotLabel || pid, shortLabel: m.shortLabel || m.slotLabel || pid, hasKey: true };
+  }
+  return null;
+}
+
+/** provider id → 品牌 id（品牌映射只由后端返回，未知回退 provider id） */
 function brandOf(provider) {
   const pid = String(provider || "").trim();
   if (!pid) return "";
   const info = providerInfoOf(pid);
   if (info && info.brand) return info.brand;
-  for (const [re, b] of FALLBACK_BRANDS) if (re.test(pid)) return b;
+  const brand = catalogBrands().find((b) => b.id === pid);
+  if (brand) return brand.id;
   return pid;
 }
 
@@ -5865,10 +5870,62 @@ function brandLabelFor(x) {
   if (!v) return "";
   const byId = providerInfoOf(v);
   if (byId && byId.brandLabel) return byId.brandLabel;
-  const byBrand = (S.providers || []).find((p) => p.brand === v && p.brandLabel);
-  if (byBrand) return byBrand.brandLabel;
-  for (const [re, b, label] of FALLBACK_BRANDS) if (re.test(v) || b === v) return label;
+  const byBrand = catalogBrands().find((b) => b.id === v || (b.slots || []).some((s) => s.id === v));
+  if (byBrand) return byBrand.label || byBrand.id;
+  const byPrev = (S.providers || []).find((p) => p.brand === v && p.brandLabel);
+  if (byPrev) return byPrev.brandLabel;
   return v;
+}
+
+/** 模型来源小标签（百炼 / Token Plan / Kimi Coding 等） */
+function sourceLabelFor(provider) {
+  const info = providerInfoOf(provider);
+  if (info?.shortLabel) return info.shortLabel;
+  if (info?.label) return info.label;
+  return brandLabelFor(provider) || String(provider || "");
+}
+
+/** 给模型对象补齐槽位/来源元数据（后端目录优先，快照兜底） */
+function enrichModelList(list) {
+  const cat = new Map();
+  for (const cm of S.catalog?.models || []) {
+    if (cm && cm.provider && cm.id) cat.set(`${cm.provider}::${cm.id}`, cm);
+  }
+  for (const b of S.catalog?.brands || []) {
+    for (const cm of b.models || []) {
+      const k = `${cm.provider}::${cm.id}`;
+      if (!cat.has(k)) cat.set(k, cm);
+    }
+    for (const slot of b.slots || []) {
+      for (const cm of slot.models || []) {
+        const k = `${cm.provider}::${cm.id}`;
+        if (!cat.has(k)) cat.set(k, cm);
+      }
+    }
+  }
+  return (Array.isArray(list) ? list : []).map((m) => {
+    if (!m || !m.provider || !m.id) return m;
+    const c = cat.get(`${m.provider}::${m.id}`) || null;
+    const info = providerInfoOf(m.provider);
+    const source = m.source || c?.source || (info?.modelsFile ? "models" : "builtin");
+    return {
+      ...m,
+      slotLabel: m.slotLabel || c?.slotLabel || info?.label || m.provider,
+      shortLabel: m.shortLabel || c?.shortLabel || info?.shortLabel || info?.label || m.provider,
+      source,
+      sourceLabel: m.sourceLabel || c?.sourceLabel || (source === "remote" ? "远端发现" : (source === "models" ? "models.json" : "内置目录")),
+    };
+  });
+}
+
+/** 后端统一模型目录接口 → 前端状态（快照 / 刷新后都从这里对齐，避免多份清单不一致） */
+function applyCatalog(cat) {
+  if (!cat || typeof cat !== "object") return;
+  S.catalog = cat;
+  S.providers = cat.providers || [];
+  S.brands = cat.brandList || (cat.brands || []).map((b) => ({ id: b.id, label: b.label }));
+  S.pendingModelRestart = !!cat.pendingRestart;
+  S.models = enrichModelList(cat.models || []);
 }
 
 function configuredBrands() {
@@ -5889,6 +5946,34 @@ function currentModelObj() {
   return (S.models || []).find((m) => m.provider === cur.provider && m.id === cur.id) || cur;
 }
 
+function modelIsAvailable(m) {
+  if (!m || !m.provider || !m.id) return false;
+  const info = providerInfoOf(m.provider);
+  if (info && info.builtin && info.hasKey === false) return false;
+  return (S.models || []).some((x) => x.provider === m.provider && x.id === m.id);
+}
+
+/** 当前模型失效检测：明确提示，不静默切换到别的模型 */
+function checkCurrentModelAvailability({ notify = false } = {}) {
+  const cur = S.model;
+  const bad = !!cur && ((S.models || []).length > 0 && !modelIsAvailable(cur));
+  if (bad && notify) {
+    toast(`当前模型 ${cur.provider}::${cur.id} 已不可用，请手动选择替代模型（会话与历史保留）`, true);
+  }
+  return !bad;
+}
+
+function unavailableHintText() {
+  const cur = S.model;
+  if (!cur) return "";
+  const info = providerInfoOf(cur.provider);
+  const missingKey = !!(info && info.builtin && info.hasKey === false);
+  const inModels = (S.models || []).some((x) => x.provider === cur.provider && x.id === cur.id);
+  if (!missingKey && !((S.models || []).length > 0 && !inModels)) return "";
+  const why = missingKey ? "凭据已删除" : "模型已下线或不在清单";
+  return `当前模型 ${cur.provider}::${cur.id} 已不可用（${why}），请手动选择替代模型；会话与历史保留。`;
+}
+
 /** 设置 → 模型：只列已配置 Key 且有可用模型的品牌 */
 function renderSettingsModelSelect() {
   const sel = $("modelSelect2");
@@ -5903,15 +5988,20 @@ function renderSettingsModelSelect() {
     sel.appendChild(o);
   }
   if (curProvider && !map.has(curBrand)) {
-    // 边界：当前 provider 失去认证/不在列表 → 兜底提示，不卡界面
-    const o = el("option", null, `${brandLabelFor(curProvider)}（当前 · 未配置 Key）`);
+    const o = el("option", null, `${brandLabelFor(curProvider)}（当前 · 不可用）`);
     o.value = "__current__";
     sel.appendChild(o);
     sel.value = "__current__";
   } else if (curBrand && map.has(curBrand)) {
     sel.value = curBrand;
   }
-  if ($("modelAddKey")) $("modelAddKey").hidden = !(curProvider && !map.has(curBrand));
+  const row = $("modelUnavailableRow");
+  const hint = $("modelUnavailableHint");
+  const txt = unavailableHintText();
+  if (row && hint) {
+    row.hidden = !txt;
+    hint.textContent = txt;
+  }
 }
 
 function pickModelForBrand(brand, preferProvider = "") {
@@ -5940,7 +6030,7 @@ async function switchBrand(brand) {
   await changeModel(`${m.provider}::${m.id}`);
 }
 
-/** 聊天区模型选择器：只列当前品牌下的版本（去重同品牌多区域 provider，优先当前 provider） */
+/** 聊天区模型选择器：按当前品牌聚合（同 id 去重并优先当前 provider，保留来源标签） */
 function brandedChatModels() {
   const cur = currentModelObj();
   const curProvider = cur?.provider || S.model?.provider || "";
@@ -5959,7 +6049,9 @@ function renderModelPicker() {
   const label = $("modelPickerLabel");
   if (!label) return;
   const cur = currentModelObj();
-  const name = cur ? (cur.name || cur.id) : "选择模型";
+  const unavailable = !!cur && ((S.models || []).length > 0 && !modelIsAvailable(cur));
+  const baseName = cur ? (cur.name || cur.id) : "选择模型";
+  const name = cur ? (unavailable ? `${baseName}（不可用）` : baseName) : baseName;
   const th = S.thinking || "medium";
   const fullLabel = `${name} · 思考 ${th}`;
   if (label.dataset.label !== fullLabel) {
@@ -5967,7 +6059,11 @@ function renderModelPicker() {
     label.innerHTML = `<span class="mp-name-part">${esc(name)}</span><span class="mp-think-part"> · 思考 ${esc(th)}</span>`;
   }
   const btn = $("modelPickerBtn");
-  if (btn) btn.title = `切换模型 / 思考强度（${name} · 思考 ${th}）`;
+  if (btn) {
+    btn.title = unavailable
+      ? `当前模型不可用，请选择替代模型（${baseName} · 思考 ${th}）`
+      : `切换模型 / 思考强度（${baseName} · 思考 ${th}）`;
+  }
 
   const list = $("mpModelList");
   if (list) {
@@ -5980,9 +6076,10 @@ function renderModelPicker() {
       b.type = "button";
       b.setAttribute("role", "option");
       b.setAttribute("aria-selected", on ? "true" : "false");
-      b.title = `${brandLabelFor(m.provider)} · ${m.name || m.id}`;
+      const src = m.shortLabel || sourceLabelFor(m.provider) || brandLabelFor(m.provider) || "";
+      b.title = `${brandLabelFor(m.provider)} · ${m.name || m.id}（来源：${m.sourceLabel || src}）`;
       const nm = el("span", "mp-name", m.name || m.id);
-      const sub = el("span", "mp-sub", brandLabelFor(m.provider) || "");
+      const sub = el("span", "mp-sub", src);
       const ck = el("span", "ico ico-check");
       ck.setAttribute("aria-hidden", "true");
       b.append(nm, sub, ck);
@@ -6699,6 +6796,7 @@ function connectWs() {
       // pi 刚就绪（比如后端重启）：强制对齐一次历史，避免界面停在上一个会话
       loadHistory(true).catch(() => {});
       refreshSnapshot().catch(() => {});
+      loadProviders().catch(() => {});
       refreshCtx(true);
       fetchHealthDetail();
     } else if (msg.type === "status") {
@@ -6760,43 +6858,124 @@ function applyAppVersion(v) {
   if (av) av.textContent = `pi-desktop v${v}`;
 }
 
-// ---------------- N-01 供应商管理 ----------------
-function renderProviderOptions() {
+// ---------------- N-01 / v1.4.6 凭据槽管理 ----------------
+function renderProviderSlotOptions(brand, preferId = "") {
   const sel = $("provSelect");
+  const row = $("provSlotRow");
   if (!sel) return;
-  const cur = sel.value;
   sel.innerHTML = "";
-  for (const p of S.providers || []) {
-    if (p.hasKey) continue; // 已配置的只留在下方列表，避免重复添加
-    const o = el("option", null, p.label || p.id);
+  if (!brand || brand === "__custom__") {
+    const o = el("option", null, "自定义端点");
+    o.value = "__custom__";
+    sel.appendChild(o);
+    sel.value = "__custom__";
+    if (row) row.hidden = true;
+    syncProviderCustomRows();
+    syncProviderKeyHint();
+    return;
+  }
+  if (row) row.hidden = false;
+  const list = (S.providers || []).filter((s) => s.brand === brand);
+  for (const p of list) {
+    const suffix = p.hasKey ? ` · 已配置（${p.apiKeyMasked || "已配置"}）` : "";
+    const o = el("option", null, `${p.label || p.id}${suffix}`);
     o.value = p.id;
     sel.appendChild(o);
   }
-  // 已配置的也允许覆盖 key：放到 optgroup 里
-  const configured = (S.providers || []).filter((p) => p.hasKey);
-  if (configured.length) {
-    const og = document.createElement("optgroup");
-    og.label = "已配置";
-    for (const p of configured) {
-      const o = el("option", null, `${p.label || p.id} · ${p.apiKeyMasked || "已配置"}`);
-      o.value = p.id;
-      og.appendChild(o);
-    }
-    sel.appendChild(og);
+  const curModelProv = S.model?.provider || "";
+  let pick = "";
+  if (preferId && list.some((p) => p.id === preferId)) pick = preferId;
+  else if (curModelProv && list.some((p) => p.id === curModelProv)) pick = curModelProv;
+  else pick = list[0]?.id || "";
+  if (pick) sel.value = pick;
+  syncProviderCustomRows();
+  syncProviderKeyHint();
+}
+
+function renderProviderOptions() {
+  const brandSel = $("provBrandSelect");
+  const slotSel = $("provSelect");
+  if (!brandSel || !slotSel) return;
+  const slots = S.providers || [];
+  const brandOrder = [];
+  const byBrand = new Map();
+  for (const s of slots) {
+    if (!byBrand.has(s.brand)) { byBrand.set(s.brand, []); brandOrder.push(s.brand); }
+    byBrand.get(s.brand).push(s);
+  }
+  const prevBrand = brandSel.value;
+  const prevSlot = slotSel.value;
+  const prevSlotInfo = (S.providers || []).find((p) => p.id === prevSlot);
+  const curModelProv = S.model?.provider || "";
+  let brandWanted = "";
+  if (prevBrand === "__custom__") brandWanted = "__custom__";
+  else if (prevBrand && brandOrder.includes(prevBrand)) brandWanted = prevBrand;
+  else if (prevSlotInfo && brandOrder.includes(prevSlotInfo.brand)) brandWanted = prevSlotInfo.brand;
+  else if (curModelProv) {
+    const cb = brandOf(curModelProv);
+    if (brandOrder.includes(cb)) brandWanted = cb;
+  }
+  if (!brandWanted) brandWanted = brandOrder[0] || "__custom__";
+  let slotWanted = "";
+  if (brandWanted !== "__custom__") {
+    if (prevSlotInfo && prevSlotInfo.brand === brandWanted) slotWanted = prevSlotInfo.id;
+    else if (curModelProv && brandOf(curModelProv) === brandWanted) slotWanted = curModelProv;
+  }
+  brandSel.innerHTML = "";
+  for (const brand of brandOrder) {
+    const list = byBrand.get(brand) || [];
+    const configured = list.filter((s) => s.hasKey).length;
+    const suffix = configured ? `（已配置 ${configured}）` : "";
+    const o = el("option", null, `${brandLabelFor(brand) || brand}${suffix}`);
+    o.value = brand;
+    brandSel.appendChild(o);
   }
   const custom = el("option", null, "自定义 / OpenAI 兼容");
   custom.value = "__custom__";
-  sel.appendChild(custom);
-  if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
-  syncProviderCustomRows();
+  brandSel.appendChild(custom);
+  if ([...brandSel.options].some((o) => o.value === brandWanted)) brandSel.value = brandWanted;
+  renderProviderSlotOptions(brandSel.value || "__custom__", slotWanted);
+}
+
+function syncProviderKeyHint() {
+  const pid = $("provSelect")?.value || "";
+  const info = pid && pid !== "__custom__" ? providerInfoOf(pid) : null;
+  const inp = $("provKey");
+  if (inp) {
+    inp.placeholder = info?.keyHint ? `${info.keyHint}...` : "sk-...";
+    inp.title = info?.label ? `${info.label}${info.hasKey ? "（已有 Key，保存将替换该槽位）" : ""}` : "";
+  }
 }
 
 function syncProviderCustomRows() {
-  const custom = $("provSelect")?.value === "__custom__";
+  const brand = $("provBrandSelect")?.value || "";
+  const custom = brand === "__custom__" || $("provSelect")?.value === "__custom__";
   for (const id of ["provCustomIdRow", "provCustomBaseRow", "provCustomModelsRow"]) {
     const row = $(id);
     if (row) row.hidden = !custom;
   }
+}
+
+/** 粘贴 Key 后按后端 keyHint 预选品牌与槽位（只预选，不强制改写） */
+function maybePreselectSlotByKey() {
+  const inp = $("provKey");
+  const sel = $("provSelect");
+  const brandSel = $("provBrandSelect");
+  if (!inp || !sel) return;
+  const v = inp.value.trim();
+  if (!v) return;
+  if (sel.value === "__custom__") return;
+  const curInfo = providerInfoOf(sel.value);
+  if (curInfo?.keyHint && v.startsWith(curInfo.keyHint)) return;
+  const candidates = (S.providers || []).filter((p) => p.keyHint && v.startsWith(p.keyHint));
+  if (!candidates.length) return;
+  const curBrand = brandSel?.value && brandSel.value !== "__custom__" ? brandSel.value : (curInfo?.brand || "");
+  const pick = candidates.find((p) => p.brand === curBrand) || candidates[0];
+  if (sel.value === pick.id && (!brandSel || brandSel.value === pick.brand)) return;
+  if (brandSel) brandSel.value = pick.brand;
+  renderProviderSlotOptions(pick.brand, pick.id);
+  const msg = $("provMsg");
+  if (msg) msg.textContent = `已预选「${brandLabelFor(pick.brand)} · ${pick.label || pick.id}」，请确认槽位（个人/团队、国内/国际）`;
 }
 
 function renderProviderList() {
@@ -6806,37 +6985,202 @@ function renderProviderList() {
   const configured = (S.providers || []).filter((p) => p.hasKey);
   if (!configured.length) { box.innerHTML = ""; return; }
   for (const p of configured) {
+    const info = providerInfoOf(p.id);
+    const mc = Array.isArray(info?.models) ? info.models.length : 0;
     const row = el("div", "res-item prov-item");
     row.appendChild(el("span", "rname", p.label || p.id));
-    row.appendChild(el("span", "rdesc", `${brandLabelFor(p.id)} · ${p.id} · ${p.apiKeyMasked || "已配置"}`));
-    const btn = el("button", "btn ghost", "清除 Key");
-    btn.type = "button";
-    btn.onclick = () => deleteProviderKey(p.id, p.label || p.id);
-    row.appendChild(btn);
+    const desc = `${brandLabelFor(p.id)} · ${p.id}${p.custom ? " · 自定义" : ""} · ${p.apiKeyMasked || "已配置"}${mc ? ` · ${mc} 个模型` : ""}`;
+    row.appendChild(el("span", "rdesc", desc));
+    const actions = el("div", "prov-actions");
+    const replaceBtn = el("button", "btn ghost", "替换");
+    replaceBtn.type = "button";
+    replaceBtn.title = `替换 ${p.label || p.id} 的 Key（不影响同品牌其它槽位）`;
+    replaceBtn.onclick = () => {
+      const brandSel = $("provBrandSelect");
+      if (brandSel && [...brandSel.options].some((o) => o.value === p.brand)) brandSel.value = p.brand;
+      renderProviderSlotOptions(p.brand, p.id);
+      const key = $("provKey");
+      if (key) { key.scrollIntoView({ behavior: "smooth", block: "center" }); try { key.focus(); } catch {} }
+      const msg = $("provMsg");
+      if (msg) msg.textContent = `请粘贴新 Key 替换「${p.label || p.id}」`;
+    };
+    const delBtn = el("button", "btn ghost", "删除");
+    delBtn.type = "button";
+    delBtn.onclick = () => deleteProviderKey(p.id, p.label || p.id);
+    actions.append(replaceBtn, delBtn);
+    row.appendChild(actions);
     box.appendChild(row);
+  }
+}
+
+/** 远端发现的新模型 / 可能下线提示（不自动删除本地模型） */
+const DISCOVERED_PAGE_SIZE = 10;
+
+function formatModelDate(ms) {
+  const n = Number(ms) || 0;
+  if (!n) return "—";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toISOString().slice(0, 10);
+}
+
+/** 远端发现的新模型：分页表格，每页最多 10 个未添加模型，不显示 6 个月前上线的旧模型 */
+function renderDiscoveredModels() {
+  const block = $("modelDiscoveredBlock");
+  const box = $("modelDiscovered");
+  if (!block || !box) return;
+  const cutoff = Date.now() - 183 * 24 * 60 * 60 * 1000;
+  const all = (S.catalog?.discovered || [])
+    .filter((d) => d && d.id && (!Number(d.created) || Number(d.created) >= cutoff))
+    .slice()
+    .sort((a, b) => (Number(b.created) || 0) - (Number(a.created) || 0) || String(a.id).localeCompare(String(b.id)));
+  const info = $("modelDiscoveredInfo");
+  if (!all.length) {
+    block.hidden = true;
+    box.innerHTML = "";
+    S.discoveredPage = 0;
+    if (info) info.textContent = "";
+    return;
+  }
+  block.hidden = false;
+  const totalPages = Math.max(1, Math.ceil(all.length / DISCOVERED_PAGE_SIZE));
+  let page = Math.min(Math.max(0, Number(S.discoveredPage) || 0), totalPages - 1);
+  S.discoveredPage = page;
+  const items = all.slice(page * DISCOVERED_PAGE_SIZE, (page + 1) * DISCOVERED_PAGE_SIZE);
+  box.innerHTML = "";
+  for (const d of items) {
+    const row = el("div", "disc-row");
+    const name = el("span", "disc-model-name", d.name || d.id);
+    name.title = d.name && d.name !== d.id ? `${d.name} · ${d.id}` : d.id;
+    const source = el("span", "disc-source", `${d.brandLabel || brandLabelFor(d.provider)} · ${d.slotLabel || sourceLabelFor(d.provider)}`);
+    source.title = source.textContent;
+    const date = el("span", "disc-date", formatModelDate(d.created));
+    date.title = d.created ? `上线时间 ${formatModelDate(d.created)}` : "远端未提供上线时间";
+    const btn = el("button", "btn", "加入本地");
+    btn.type = "button";
+    btn.onclick = () => addDiscoveredModel(d.provider, d.id, btn);
+    row.append(name, source, date, btn);
+    box.appendChild(row);
+  }
+  if (info) info.textContent = `共 ${all.length} 个未添加`;
+  if ($("modelDiscoveredPage")) $("modelDiscoveredPage").textContent = `${page + 1} / ${totalPages}`;
+  const prev = $("modelDiscoveredPrev");
+  const next = $("modelDiscoveredNext");
+  if (prev) {
+    prev.disabled = page <= 0;
+    prev.onclick = () => { if ((Number(S.discoveredPage) || 0) > 0) { S.discoveredPage = Number(S.discoveredPage) - 1; renderDiscoveredModels(); } };
+  }
+  if (next) {
+    next.disabled = page >= totalPages - 1;
+    next.onclick = () => { if ((Number(S.discoveredPage) || 0) < totalPages - 1) { S.discoveredPage = Number(S.discoveredPage) + 1; renderDiscoveredModels(); } };
   }
 }
 
 async function loadProviders() {
   try {
-    const r = await api("/api/models/providers");
-    S.providers = r.providers || [];
-    S.brands = r.brands || [];
+    const r = await api("/api/models/catalog");
+    applyCatalog(r);
   } catch {}
   renderProviderOptions();
   renderProviderList();
   renderSettingsModelSelect();
   renderModelPicker();
+  renderDiscoveredModels();
 }
 
-async function restartPiAndRefreshModels() {
-  try { await api("/api/pi/restart", { method: "POST", body: {} }); } catch (e) { toast("重启 pi 失败：" + e.message, true); }
-  for (let i = 0; i < 12; i++) {
+/** 模型配置变更后刷新快照与统一目录（后端已重载 pi，不再额外调 /api/pi/restart） */
+async function refreshAfterModelChange() {
+  for (let i = 0; i < 4; i++) {
     await refreshSnapshot().catch(() => {});
-    if (i >= 1) break;
-    await new Promise((res) => setTimeout(res, 400));
+    await loadProviders();
+    if ((S.models || []).length) break;
+    await new Promise((res) => setTimeout(res, 250));
   }
-  await loadProviders();
+  renderProviderOptions();
+  renderProviderList();
+  renderSettingsModelSelect();
+  renderModelPicker();
+  renderDiscoveredModels();
+}
+
+/** 配置变更遇到活跃任务：提示是否立即重启 pi，默认等任务结束后自动生效 */
+async function handleBusyModelChange(r, msgEl) {
+  if (!r?.busy) return { restarted: !!r?.restarted, pending: !!r?.pendingRestart };
+  const ok = await appConfirm({
+    title: "模型配置已保存",
+    message: "当前有任务正在运行，已阻止自动重启 pi 打断回答。是否立即重启 pi 使配置生效？",
+    detail: "取消：等当前任务结束后自动重载生效（当前会话与历史保留）",
+    confirmText: "立即重启",
+    cancelText: "任务结束后生效",
+  });
+  if (!ok) {
+    if (msgEl) msgEl.textContent = "配置已保存，当前任务结束后自动生效";
+    toast("配置已保存，当前任务结束后自动生效");
+    return { restarted: false, pending: true };
+  }
+  try {
+    if (msgEl) msgEl.textContent = "正在重启 pi…";
+    const rr = await api("/api/models/reload", { method: "POST", body: { force: true } });
+    if (rr.catalog) applyCatalog(rr.catalog);
+    if (msgEl) msgEl.textContent = rr.ok ? "已重启 pi 并生效" : (rr.error || "重启失败");
+    return { restarted: !!rr.ok, pending: !!rr.pendingRestart, error: rr.error || "" };
+  } catch (e) {
+    if (msgEl) msgEl.textContent = e.message;
+    toast(e.message, true);
+    return { restarted: false, pending: true, error: e.message };
+  }
+}
+
+async function refreshModels() {
+  const btn = $("modelRefresh");
+  const msg = $("modelRefreshMsg");
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = "正在刷新模型…";
+  try {
+    const r = await api("/api/models/refresh", { method: "POST", body: {} });
+    if (r.catalog && !r.busy) applyCatalog(r.catalog);
+    let forcedRestart = false;
+    if (r.busy) {
+      const h = await handleBusyModelChange(r, msg);
+      forcedRestart = !!h?.restarted;
+    }
+    await refreshAfterModelChange();
+    const parts = [];
+    if (r.discovered?.length) parts.push(`发现 ${r.discovered.length} 个新模型`);
+    if (r.offline?.length) parts.push(`已下架 ${r.offline.length} 个下线模型`);
+    if (r.errors?.length) parts.push(`${r.errors.length} 个槽位探测失败`);
+    if (r.autoAddedProviders?.length) parts.push(`已自动补入 ${r.autoAddedProviders.length} 个槽位`);
+    if (S.pendingModelRestart) parts.push("配置将在当前任务结束后生效");
+    else parts.push((r.restarted || forcedRestart) ? "已重载 pi 生效" : "已刷新");
+    if (msg) msg.textContent = parts.join("；");
+    toast(parts.join("；"));
+    checkCurrentModelAvailability({ notify: true });
+    renderSettingsModelSelect();
+    renderModelPicker();
+  } catch (e) {
+    if (msg) msg.textContent = e.message;
+    toast(e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function addDiscoveredModel(provider, modelId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("/api/models/catalog/add", { method: "POST", body: { provider, modelIds: [modelId] } });
+    if (r.busy) await handleBusyModelChange(r, $("modelRefreshMsg"));
+    if (r.catalog && !r.busy) applyCatalog(r.catalog);
+    await refreshAfterModelChange();
+    const msg = $("modelRefreshMsg");
+    const pending = !!S.pendingModelRestart;
+    if (msg) msg.textContent = pending ? `已写入 models.json（${modelId}），当前任务结束后生效` : `已加入本地并生效：${modelId}`;
+    toast(pending ? `已加入本地（任务结束后生效）：${modelId}` : `已加入本地模型：${modelId}`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function testProviderConnection() {
@@ -6851,7 +7195,7 @@ async function testProviderConnection() {
   try {
     const r = await api("/api/models/providers/test", { method: "POST", body });
     if (r.ok) {
-      if (msg) msg.textContent = "连接成功";
+      if (msg) msg.textContent = `连接成功${r.models?.length ? `（${r.models.length} 个模型）` : ""}`;
       toast("连接成功");
       if (sel === "__custom__" && r.models?.length && $("provCustomModels") && !$("provCustomModels").value.trim()) {
         $("provCustomModels").value = r.models.slice(0, 10).join(", ");
@@ -6886,14 +7230,34 @@ async function saveProviderKey() {
   try {
     const r = await api("/api/models/providers", { method: "POST", body: payload });
     if ($("provKey")) $("provKey").value = "";
-    if (msg) msg.textContent = "正在重启 pi…";
-    await restartPiAndRefreshModels();
+    if (r.busy) {
+      await handleBusyModelChange(r, msg);
+      await refreshAfterModelChange();
+      if (S.pendingModelRestart) {
+        if (msg) msg.textContent = "配置已保存，当前任务结束后自动生效";
+        toast("配置已保存，当前任务结束后自动生效");
+        return;
+      }
+    }
+    if (msg) msg.textContent = "正在加载新模型…";
+    await refreshAfterModelChange();
+    if (S.pendingModelRestart) {
+      if (msg) msg.textContent = "配置已保存，当前任务结束后自动生效";
+      toast("配置已保存，当前任务结束后自动生效");
+      return;
+    }
     const brand = brandOf(r.provider);
     const m = pickModelForBrand(brand, r.provider);
-    if (m) await changeModel(`${m.provider}::${m.id}`);
+    if (r.probeWarning) toast("连接提示：" + r.probeWarning);
+    if (m) {
+      await changeModel(`${m.provider}::${m.id}`);
+      if (msg) msg.textContent = "已启用";
+      toast(`凭据已保存并启用：${brandLabelFor(brand)} · ${m.name || m.id}`);
+    } else {
+      if (msg) msg.textContent = "Key 已保存，但没有可用模型";
+      toast("Key 已保存，但该槽位没有可用模型（请检查 Base URL / 模型 ID）", true);
+    }
     await loadProviders();
-    if (msg) msg.textContent = "已启用";
-    toast(`供应商已添加并启用：${brandLabelFor(brand)}`);
   } catch (e) {
     if (msg) msg.textContent = e.message;
     toast(e.message, true);
@@ -6904,21 +7268,33 @@ async function saveProviderKey() {
 
 async function deleteProviderKey(provider, label) {
   const ok = await appConfirm({
-    title: "清除供应商 Key",
-    message: `清除 ${label || provider} 的 API Key？`,
-    confirmText: "清除",
+    title: "删除凭据槽",
+    message: `删除 ${label || provider} 的 API Key？同品牌其它槽位不受影响。`,
+    confirmText: "删除",
+    danger: true,
   });
   if (!ok) return;
+  let cleanModels = false;
+  const info = providerInfoOf(provider);
+  if (info?.modelsFile) {
+    cleanModels = await appConfirm({
+      title: "清理模型配置",
+      message: `是否同时清理 models.json 中「${label || provider}」的模型配置？`,
+      detail: "选「仅删 Key」会保留 models.json 片段，之后可手动恢复。",
+      confirmText: "一并清理",
+      cancelText: "仅删 Key",
+      danger: true,
+    });
+  }
   try {
-    await api(`/api/models/providers/${encodeURIComponent(provider)}`, { method: "DELETE" });
-    toast("Key 已清除，正在重启 pi…");
-    await restartPiAndRefreshModels();
-    const map = configuredBrands();
-    if (!S.model || !map.has(brandOf(S.model.provider))) {
-      const firstBrand = map.keys().next().value;
-      if (firstBrand) { const m = pickModelForBrand(firstBrand); if (m) await changeModel(`${m.provider}::${m.id}`); }
-      else renderSettingsModelSelect();
-    }
+    const r = await api(`/api/models/providers/${encodeURIComponent(provider)}`, { method: "DELETE", body: { cleanModels } });
+    toast("Key 已清除，正在刷新模型…");
+    if (r.busy) await handleBusyModelChange(r, $("provMsg"));
+    await refreshAfterModelChange();
+    // 不静默切换：明确提示当前模型不可用，由用户手动选择替代模型
+    checkCurrentModelAvailability({ notify: true });
+    renderSettingsModelSelect();
+    renderModelPicker();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -7760,8 +8136,13 @@ function bindSettingsEvents() {
         try {
           const data = JSON.parse(String(reader.result));
           const r = await api("/api/models/import", { method: "POST", body: { data } });
-          $("modelImportHint").textContent = `已导入 ${r.models} 个模型：${r.providers.join(", ")}（重启 pi 后生效）`;
-          toast("模型已导入，重启 pi 后生效");
+          if (r.busy) await handleBusyModelChange(r, $("modelImportHint"));
+          await refreshAfterModelChange();
+          const pending = !!S.pendingModelRestart;
+          const hinted = `已导入 ${r.models} 个模型：${r.providers.join(", ")}（${pending ? "当前任务结束后生效" : "已生效"}）`;
+          $("modelImportHint").textContent = hinted;
+          toast(pending ? "模型已导入，当前任务结束后生效" : "模型已导入并生效");
+          checkCurrentModelAvailability({ notify: true });
         } catch (e) { toast(e.message, true); }
       };
       reader.readAsText(f);
@@ -7783,12 +8164,14 @@ function bindSettingsEvents() {
   });
 
   $("modelSelect2").onchange = (e) => switchBrand(e.target.value);
-  if ($("modelAddKey")) $("modelAddKey").onclick = () => {
-    const sec = $("provSelect");
-    if (sec) { sec.scrollIntoView({ behavior: "smooth", block: "center" }); try { sec.focus(); } catch {} }
-  };
+  if ($("modelRefresh")) $("modelRefresh").onclick = () => refreshModels();
   $("thinkingSelect2").onchange = (e) => changeThinking(e.target.value);
-  if ($("provSelect")) $("provSelect").onchange = () => syncProviderCustomRows();
+  if ($("provBrandSelect")) $("provBrandSelect").onchange = () => {
+    renderProviderSlotOptions($("provBrandSelect").value);
+    const msg = $("provMsg"); if (msg) msg.textContent = "";
+  };
+  if ($("provSelect")) $("provSelect").onchange = () => { syncProviderCustomRows(); syncProviderKeyHint(); };
+  if ($("provKey")) $("provKey").addEventListener("input", () => maybePreselectSlotByKey());
   if ($("provSave")) $("provSave").onclick = () => saveProviderKey();
   if ($("provTest")) $("provTest").onclick = () => testProviderConnection();
   if ($("balFollowPi")) $("balFollowPi").onchange = async () => {
@@ -8524,12 +8907,8 @@ async function detectShell(timeout = 450) {
     api("/api/snapshot"),
     api("/api/sessions"),
     api("/api/themes"),
-    api("/api/models/providers"),
+    api("/api/models/catalog"),
   ]);
-  if (provRes.status === "fulfilled") {
-    S.providers = provRes.value.providers || [];
-    S.brands = provRes.value.brands || [];
-  }
   if (S.gateShown) return;
 
   // 主题列表要在 applySettings 之前就位（要算 toned 色板和头像）
@@ -8544,8 +8923,14 @@ async function detectShell(timeout = 450) {
     toast("读取设置失败：" + stRes.reason, true);
   }
 
+  if (provRes.status === "fulfilled") applyCatalog(provRes.value);
   if (snapRes.status === "fulfilled") applySnapshot(snapRes.value);
   else toast("连接本地服务失败：" + snapRes.reason, true);
+  renderProviderOptions();
+  renderProviderList();
+  renderSettingsModelSelect();
+  renderModelPicker();
+  renderDiscoveredModels();
 
   if (sessRes.status === "fulfilled") {
     S.sessions = sessRes.value.groups || [];

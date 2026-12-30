@@ -20,7 +20,8 @@ try {
 
 $script:balProviders = @()      # 已配置的供应商 (含 HttpClient)
 $script:balConfigPath = ""      # 实际读取的配置文件路径
-$script:balStatus = "noconfig"  # ok | noconfig | badcfg
+$script:balStatus = "noconfig"  # ok | noconfig | badcfg | unsupported
+$script:balUnsupportedMsg = ""  # 当前模型不支持/未同步时的提示（只含英文品牌名）
 $script:balTask = $null         # 进行中的 Task<string>
 $script:balCur = $null          # 进行中的供应商
 $script:balCurIdx = 0           # 进行中的供应商下标 (气泡角标用)
@@ -176,6 +177,7 @@ function Initialize-Balance {
   foreach ($old in $script:balProviders) { try { $old.client.Dispose() } catch {} }
   $script:balProviders = @()
   $script:balStatus = "noconfig"
+  $script:balUnsupportedMsg = ""
   $script:balTask = $null; $script:balCur = $null; $script:balCurIdx = 0; $script:balRotate = 0
   $script:balLast = $null; $script:balLastAt = [DateTime]::MinValue
   if (-not (Test-Path $ConfigPath)) { Write-BalLog "未找到配置 $ConfigPath"; return $false }
@@ -216,16 +218,40 @@ function Initialize-Balance {
       label        = if ($raw.label) { "$($raw.label)" } else { "余额" }
       unit         = if ($raw.unit) { "$($raw.unit)" } else { "" }
       scale        = if ($raw.scale) { [double]$raw.scale } else { 1.0 }
+      isAuto       = ($raw._auto -eq "pi")
     }
     $script:balProviders += $p
     Write-BalLog "供应商就绪: $name ($type) -> $url"
   }
-  # 跟随 pi 当前模型（F: 单击桌宠查询 pi 正在使用的模型余额）：只查自动同步的第一个供应商
-  if ($cfg.followPi -eq $true -and $script:balProviders.Count -gt 1) {
-    $keep = $script:balProviders[0]
-    foreach ($drop in @($script:balProviders | Select-Object -Skip 1)) { try { $drop.client.Dispose() } catch {} }
-    $script:balProviders = @($keep)
-    Write-BalLog "followPi=true -> 仅查询当前 pi 模型: $($keep.name)"
+  # 跟随 pi 当前模型：只认后端同步的 _auto=pi 条目；不支持/未同步时不回退手动条目
+  if ($cfg.followPi -eq $true) {
+    $piAuto = $cfg.piAuto
+    $autoProv = @($script:balProviders | Where-Object { $_.isAuto } | Select-Object -First 1)
+    $supported = $true
+    if ($null -ne $piAuto -and $null -ne $piAuto.PSObject.Properties['supported'] -and $piAuto.supported -eq $false) { $supported = $false }
+    if ($supported -and $autoProv.Count -gt 0) {
+      $keep = $autoProv[0]
+      foreach ($drop in @($script:balProviders)) {
+        if (-not [object]::ReferenceEquals($drop, $keep)) { try { $drop.client.Dispose() } catch {} }
+      }
+      $script:balProviders = @($keep)
+      Write-BalLog "followPi=true -> 仅查询当前 pi 模型: $($keep.name)"
+    } elseif ($null -ne $piAuto) {
+      $uname = if ($piAuto.name) { "$($piAuto.name)" } else { "当前模型" }
+      foreach ($drop in @($script:balProviders)) { try { $drop.client.Dispose() } catch {} }
+      $script:balProviders = @()
+      $script:balStatus = "unsupported"
+      if ($supported) { $script:balUnsupportedMsg = "$uname 余额配置未同步" }
+      else { $script:balUnsupportedMsg = "$uname 暂不支持余额查询" }
+      Write-BalLog "followPi=true -> $($script:balUnsupportedMsg)"
+      return $false
+    } elseif ($script:balProviders.Count -gt 1) {
+      # 兼容旧版 balance.json（还没有 piAuto 字段）：保持只查第一个，不轮询手动条目
+      $keep = $script:balProviders[0]
+      foreach ($drop in @($script:balProviders | Select-Object -Skip 1)) { try { $drop.client.Dispose() } catch {} }
+      $script:balProviders = @($keep)
+      Write-BalLog "followPi=true -> 仅查询当前 pi 模型: $($keep.name)"
+    }
   }
   if ($script:balProviders.Count -gt 0) { $script:balStatus = "ok"; return $true }
   $script:balStatus = "noconfig"
@@ -235,6 +261,9 @@ function Initialize-Balance {
 
 # 发起一次查询; 返回应当立即显示的气泡文本
 function Start-BalanceQuery {
+  if ($script:balStatus -eq "unsupported") {
+    return $script:balUnsupportedMsg
+  }
   if ($script:balStatus -eq "noconfig") {
     return "余额查询未配置`n右键 → 余额配置"
   }
