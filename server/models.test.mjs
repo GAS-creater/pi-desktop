@@ -290,3 +290,30 @@ test("v1.4.6 桌宠余额品牌英文名：通义千问 Qwen → Qwen，不显�
   assert.equal(brandEnglishName("xiaomi-token-plan-sgp"), "Xiaomi");
   assert.equal(brandEnglishName("deepseek"), "DeepSeek");
 });
+
+test("v1.4.6 扩展 provider 联动：pi-free 注册的 llm7 出现在选模型目录，不进凭据管理页", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "pi-catalog-ext-"));
+  process.env.PI_AUTH_FILE = join(tmp, "auth.json");
+  process.env.PI_MODELS_FILE = join(tmp, "models.json");
+  writeFileSync(process.env.PI_AUTH_FILE, JSON.stringify({ deepseek: { type: "api_key", key: "sk-c" } }));
+  writeFileSync(process.env.PI_MODELS_FILE, JSON.stringify({ providers: {} }));
+  try {
+    const store = await import(`./model-store.js?t=${Date.now()}`);
+    const available = [
+      { provider: "deepseek", id: "deepseek-flash", name: "DS Flash" },
+      // llm7 既无预设槽位，也不在 models.json/auth.json —— 只能来自扩展
+      { provider: "llm7", id: "default", name: "LLM7 Default" },
+      { provider: "llm7", id: "fast", name: "LLM7 Fast" },
+    ];
+    const cat = store.buildModelCatalog({ available, remoteState: {}, currentProvider: "deepseek" });
+    const ext = cat.brands.find((b) => b.id === "llm7");
+    assert.ok(ext, "扩展 provider 应作为品牌出现在目录里");
+    assert.deepEqual(ext.models.map((m) => m.id).sort(), ["default", "fast"]);
+    assert.ok(ext.models.every((m) => m.source === "extension" && m.sourceLabel === "扩展"));
+    assert.ok(cat.models.some((m) => m.provider === "llm7" && m.id === "default"), "扁平模型列表也要含扩展模型（前端 S.models 消费）");
+    assert.ok(!cat.providers.some((p) => p.id === "llm7"), "扩展槽位不进凭据管理 providers 列表");
+    assert.equal(cat.brands.find((b) => b.id === "DeepSeek").models.length, 1, "预设槽位不受影响");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

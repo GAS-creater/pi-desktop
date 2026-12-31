@@ -196,6 +196,7 @@ const SOURCE_LABELS = {
   builtin: "内置目录",
   models: "models.json",
   remote: "远端发现",
+  extension: "扩展",
 };
 
 /**
@@ -283,10 +284,45 @@ export function buildModelCatalog({ available = [], remoteState = {}, currentPro
     });
   }
 
-  // 品牌分组：预设顺序优先，自定义品牌按槽位出现顺序补在后面
+  // 扩展（pi-free 等）运行时注册的 provider：不在预设/models.json/auth.json 里，
+  // 但 pi get_available_models 能返回。合成只读「扩展」槽位，让 GUI 与 TUI 联动；
+  // 不进 providers 列表（凭据由扩展自管），只进目录供选模型。
+  for (const [pid, raw] of availByProv.entries()) {
+    if (slotMap.has(pid)) continue;
+    const extSlot = {
+      id: pid, label: pid, shortLabel: pid,
+      brand: brandOf(pid), brandLabel: brandLabelOf(brandOf(pid)),
+      baseUrl: "", api: "openai-completions",
+      builtin: false, custom: false, extension: true,
+      needsModels: false, keyHint: "", defaultModels: [],
+      hasKey: true, apiKeyMasked: "", balanceSupported: false, modelsFile: false,
+    };
+    const models = [];
+    const seenExt = new Set();
+    for (const m of raw) {
+      const id = String(m.id);
+      if (seenExt.has(id)) continue;
+      seenExt.add(id);
+      models.push({
+        ...m,
+        provider: pid,
+        id,
+        name: m.name || id,
+        slotLabel: extSlot.label,
+        shortLabel: extSlot.shortLabel,
+        source: "extension",
+        sourceLabel: SOURCE_LABELS.extension,
+      });
+    }
+    if (!models.length) continue;
+    slotMap.set(pid, extSlot);
+    enrichedSlots.push({ ...extSlot, models, discovered: [], offline: [], lastRefreshAt: 0, refreshOk: null, refreshError: "" });
+  }
+
+  // 品牌分组：预设顺序优先，自定义/扩展品牌按槽位出现顺序补在后面
   const brandOrder = brandList();
   const knownBrands = new Set(brandOrder.map((b) => b.id));
-  for (const s of slots) {
+  for (const s of enrichedSlots) {
     if (s.brand && !knownBrands.has(s.brand)) {
       knownBrands.add(s.brand);
       brandOrder.push({ id: s.brand, label: s.brandLabel || s.brand });
