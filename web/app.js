@@ -1533,15 +1533,12 @@ async function respondApproval(id, payload) {
 function renderUiRequest(req) {
   if (!req || req.id == null) return;
   if (!APPROVAL_METHODS.has(req.method)) {
-    // notify / setStatus 等不需要回包，沿用原来的轻量展示；只有标题时标题和按钮排同一行
-    const card = el("div", "ui-card" + (req.message ? "" : " ui-card-inline"));
-    card.appendChild(el("div", "ui-title", req.title || "pi 需要你的确认"));
-    if (req.message) card.appendChild(el("div", "ui-msg", req.message));
-    const btns = el("div", "ui-btns");
-    const ok = el("button", null, "知道了"); ok.onclick = () => card.remove(); btns.appendChild(ok);
-    card.appendChild(btns);
-    S.msgsEl.appendChild(card);
-    scrollBottom(true);
+    // 非审批事件：setStatus / setWidget / setTitle 等只是状态同步，不进聊天区
+    // notify 改用轻量 toast，不需要再点“知道了”确认
+    if (req.method === "notify") {
+      const text = String(req.message || req.title || "").trim();
+      if (text) toast(text, req.notifyType === "error" || req.notifyType === "warning");
+    }
     return;
   }
   if (S.uiRequests.has(req.id)) return;
