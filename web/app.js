@@ -2579,12 +2579,22 @@ function restoreDraft(path = S.activePath) {
 }
 
 async function openSession(path) {
-  if (path === S.activePath && !S.switching) return;
   if (S.switching) {
     // 连点多个会话：记住最后一次，等当前这趟切完再跟上
     S.pendingSwitch = path;
     return;
   }
+
+  // 点击其他工作区的会话时，先把工作区切过去（会重启 pi 到该目录），再打开目标会话
+  const target = findSessionByPath(path);
+  const targetCwd = normPath(target?.cwd || "");
+  const curWs = normPath(S.wsRoot || S.currentWorkspace || "");
+  if (targetCwd && curWs && targetCwd !== curWs) {
+    if (isBusy() || S.wsBusy) { toast("当前有任务在运行，暂不能切换工作区", true); return; }
+    return switchWorkspace(targetCwd, { openPath: path });
+  }
+
+  if (path === S.activePath && !S.switching) return;
 
   const prev = S.activePath;
   const prevId = S.currentSessionId;
@@ -2978,13 +2988,17 @@ async function switchWorkspace(path, opts = {}) {
     await loadWorkspace().catch(() => {});
     await waitPiReady(16000);
     await loadSessions().catch(() => {});
-    const root = normPath(S.wsRoot);
-    const group = (S.sessions || []).find((g) => normPath(g.cwd || "") === root);
-    const sess = group && (group.sessions.find((x) => !x.archived) || group.sessions[0]);
-    if (sess && sess.path) {
-      await openSession(sess.path).catch(() => {});
+    if (opts.openPath) {
+      await openSession(opts.openPath).catch(() => {});
     } else {
-      await newChat();
+      const root = normPath(S.wsRoot);
+      const group = (S.sessions || []).find((g) => normPath(g.cwd || "") === root);
+      const sess = group && (group.sessions.find((x) => !x.archived) || group.sessions[0]);
+      if (sess && sess.path) {
+        await openSession(sess.path).catch(() => {});
+      } else {
+        await newChat();
+      }
     }
     loadHistory(true).catch(() => {});
     loadWorkspace().catch(() => {});

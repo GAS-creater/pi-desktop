@@ -693,10 +693,11 @@ button { cursor: pointer; }
   background: color-mix(in srgb, var(--warn) 6%, var(--panel));
   border-radius: 10px;
   padding: 13px 15px;
+  text-align: left;
 }
 .ui-title { font-weight: 600; margin-bottom: 5px; font-size: 13px; }
 .ui-msg { color: var(--text-dim); font-size: 12.5px; white-space: pre-wrap; }
-.ui-btns { display: flex; gap: 7px; margin-top: 11px; flex-wrap: wrap; }
+.ui-btns { display: flex; gap: 7px; margin-top: 11px; flex-wrap: wrap; justify-content: flex-end; }
 .ui-btns button {
   padding: 5px 13px; border-radius: 7px; font-size: 12px;
   border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
