@@ -6773,7 +6773,10 @@ function handleStatusMessage(d = {}) {
     const stall = d.reason === "stall";
     setPiState("restarting", d.reason || null);
     S.stallReloading = stall;
-    setNetBar("warn", stall ? "检测到任务无响应，正在自动重新加载…" : `正在重新加载 pi…（${d.reason || "重启"}）`, stall ? "stall" : "pi");
+    // 切换工作区是用户主动操作，不弹「正在重新加载 pi」提示条
+    if (d.reason !== "workspace") {
+      setNetBar("warn", stall ? "检测到任务无响应，正在自动重新加载…" : `正在重新加载 pi…（${d.reason || "重启"}）`, stall ? "stall" : "pi");
+    }
     return;
   }
   if (d.limitReached || d.givingUp) {
