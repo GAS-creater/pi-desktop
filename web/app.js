@@ -3839,13 +3839,15 @@ function stopRunTicker() {
 function activeInterruptedInfo() {
   if (S.continuingTask || S.streaming) return null;
   const cur = S.wb?.currentRun;
-  if (cur && cur.status === "interrupted") {
-    return { error: cur.error || "任务被中断", runId: cur.id || null, preview: cur.promptPreview || "" };
+  if (cur && (cur.status === "interrupted" || cur.status === "aborted")) {
+    const paused = cur.status === "aborted";
+    return { error: paused ? "" : (cur.error || "任务被中断"), paused, runId: cur.id || null, preview: cur.promptPreview || "" };
   }
   const sid = S.currentSessionId || S.wb?.session?.id || null;
   const st = sid ? S.sessionStates?.[sid] : null;
-  if (st && st.status === "interrupted") {
-    return { error: st.error || "任务被中断", runId: st.runId || null, preview: "" };
+  if (st && (st.status === "interrupted" || st.status === "aborted")) {
+    const paused = st.status === "aborted";
+    return { error: paused ? "" : (st.error || "任务被中断"), paused, runId: st.runId || null, preview: "" };
   }
   return null;
 }
@@ -3864,7 +3866,7 @@ function updateContinueBar() {
   if (box) box.classList.add("has-continue");
   const busy = !!S.streaming || isBusy() || S.piState !== "connected";
   btn.disabled = busy;
-  btn.title = info.error ? `继续任务（中断原因：${info.error}）` : "继续刚才被中断的任务（不重复已完成步骤）";
+  btn.title = info.error ? `继续任务（中断原因：${info.error}）` : (info.paused ? "继续刚才暂停的任务（不重复已完成步骤）" : "继续刚才被中断的任务（不重复已完成步骤）");
   btn.setAttribute("aria-label", info.error ? `继续任务：${info.error}` : "继续任务");
 }
 
@@ -3874,27 +3876,27 @@ async function continueInterruptedTask() {
   if (S.piState !== "connected") return toast("pi 尚未就绪，请稍候再继续", true);
   const info = activeInterruptedInfo() || { error: "", preview: "" };
   const preview = String(info.preview || "").replace(/\s+/g, " ").trim();
-  let msg = "继续刚才被中断的任务：请从上次中断处接着完成，不要重复已经完成的步骤，并先确认当前工作区文件状态。";
-  if (preview) {
-    msg = `继续刚才被中断的任务（原任务：${preview.slice(0, 240)}）。请从上次中断处接着完成，不要重复已经完成的步骤，并先确认当前工作区文件状态。`;
-  }
   const input = $("input");
-  const savedDraft = input ? input.value : "";
+  // 输入框里已经有用户自己的需求时，直接按输入框内容发送，不用预设文案覆盖它
+  const ownText = input ? input.value.trim() : "";
+  const head = info.paused ? "继续刚才暂停的任务" : "继续刚才被中断的任务";
+  let msg = `${head}：请从上次中断处接着完成，不要重复已经完成的步骤，并先确认当前工作区文件状态。`;
+  if (preview) {
+    msg = `${head}（原任务：${preview.slice(0, 240)}）。请从上次中断处接着完成，不要重复已经完成的步骤，并先确认当前工作区文件状态。`;
+  }
   S.continuingTask = true;
   updateContinueBar();
   try {
+    if (ownText) {
+      await send();
+      return;
+    }
     if (input) {
       input.value = msg;
       autoGrow();
       updateSendBtn();
     }
     await send();
-    if (input && savedDraft.trim() && !input.value.trim()) {
-      input.value = savedDraft;
-      autoGrow();
-      updateSendBtn();
-      saveDraft();
-    }
   } finally {
     S.continuingTask = false;
     updateContinueBar();
