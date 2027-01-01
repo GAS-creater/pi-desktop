@@ -2512,6 +2512,22 @@ html[data-theme="light"] {
 .md-preview .tex-overline { border-top: 1px solid currentColor; padding-top: 1px; }
 .md-preview .tex-underline { border-bottom: 1px solid currentColor; }
 .md-preview .tex-cmd { font-style: normal; opacity: .85; }
+.md-preview .tex-accent { position: relative; display: inline-block; padding-top: .12em; line-height: 1.05; }
+.md-preview .tex-accent::before {
+  position: absolute; left: 0; right: 0; top: -.62em; text-align: center;
+  font-size: .72em; line-height: 1; pointer-events: none; font-style: normal;
+}
+.md-preview .tex-rightarrow::before { content: "→"; }
+.md-preview .tex-leftarrow::before { content: "←"; }
+.md-preview .tex-hat::before { content: "\02C6"; }
+.md-preview .tex-bar::before { content: "\203E"; }
+.md-preview .tex-tilde::before { content: "~"; }
+.md-preview .tex-dot::before { content: "·"; }
+.md-preview .tex-ddot::before { content: "··"; }
+.md-preview .tex-check::before { content: "\02C7"; }
+.md-preview .tex-breve::before { content: "\02D8"; }
+.md-preview .tex-acute::before { content: "\00B4"; }
+.md-preview .tex-grave::before { content: "`"; }
 
 /* CSV / TSV 表格 */
 .fp-table-wrap { overflow: auto; max-width: 100%; border: 1px solid var(--border-soft); border-radius: 8px; }

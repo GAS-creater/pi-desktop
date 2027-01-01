@@ -45,3 +45,19 @@ test("F-01 Markdown 链接：不安全协议降级纯文本，URL 单次转义",
   const badImg = md("![a](javascript:alert(1))");
   assert.ok(!badImg.includes("<img"));
 });
+
+
+test("LaTeX 矢量/重音命令渲染（\\vec 等）", () => {
+  const vec = md("$$\\oint_S \\vec E\\cdot d\\vec S=\\frac{q_{\\text{内}}}{\\varepsilon_0}$$");
+  assert.ok(vec.includes('class="tex-accent tex-rightarrow"'), vec);
+  assert.ok(!vec.includes("tex-cmd"), vec);
+  assert.ok(!/>vec</.test(vec), vec);
+
+  const braces = md("$\\vec{E}+\\hat{x}+\\bar{y}+\\tilde{z}+\\dot{v}+\\ddot{a}$");
+  for (const cls of ["tex-rightarrow", "tex-hat", "tex-bar", "tex-tilde", "tex-dot", "tex-ddot"]) {
+    assert.ok(braces.includes(cls), `${cls} in ${braces}`);
+  }
+  assert.ok(braces.includes(">E</span>"), braces);
+  const over = md("$\\overrightarrow{AB}$");
+  assert.ok(over.includes("AB</span>"), over);
+});

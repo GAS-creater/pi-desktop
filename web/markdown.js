@@ -201,7 +201,8 @@ const TEX_SYMBOLS = {
   psi: "ψ", omega: "ω",
   Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π",
   Sigma: "Σ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
-  sum: "∑", prod: "∏", int: "∫", infty: "∞", partial: "∂", nabla: "∇",
+  sum: "∑", prod: "∏", int: "∫", iint: "∬", iiint: "∭", oint: "∮", infty: "∞", partial: "∂", nabla: "∇",
+  therefore: "∴", because: "∵",
   emptyset: "∅", forall: "∀", exists: "∃", prime: "′",
   angle: "∠", perp: "⊥", parallel: "∥", ldots: "…", dots: "…", cdots: "⋯",
   quad: "\u2003", qquad: "\u2003\u2003", ";": "\u2005", ":": "\u2005",
@@ -269,6 +270,14 @@ function renderTex(src) {
     }
     if (cmd === "overline") return `<span class="tex-overline">${readArgHtml()}</span>`;
     if (cmd === "underline") return `<span class="tex-underline">${readArgHtml()}</span>`;
+    const ACCENTS = {
+      vec: "rightarrow", overrightarrow: "rightarrow", overleftarrow: "leftarrow",
+      hat: "hat", widehat: "hat", bar: "bar", tilde: "tilde", widetilde: "tilde",
+      dot: "dot", ddot: "ddot", check: "check", breve: "breve", acute: "acute", grave: "grave",
+    };
+    if (Object.prototype.hasOwnProperty.call(ACCENTS, cmd)) {
+      return `<span class="tex-accent tex-${ACCENTS[cmd]}">${readArgHtml()}</span>`;
+    }
     if (["left", "right", "big", "Big", "bigg", "Bigg"].includes(cmd)) {
       skipSpaces();
       if (i >= n) return "";
