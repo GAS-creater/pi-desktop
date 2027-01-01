@@ -698,6 +698,9 @@ button { cursor: pointer; }
 .ui-title { font-weight: 600; margin-bottom: 5px; font-size: 13px; }
 .ui-msg { color: var(--text-dim); font-size: 12.5px; white-space: pre-wrap; }
 .ui-btns { display: flex; gap: 7px; margin-top: 11px; flex-wrap: wrap; justify-content: flex-end; }
+.ui-card.ui-card-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ui-card.ui-card-inline .ui-title { flex: 1; min-width: 0; margin-bottom: 0; }
+.ui-card.ui-card-inline .ui-btns { flex: none; margin-top: 0; flex-wrap: nowrap; }
 .ui-btns button {
   padding: 5px 13px; border-radius: 7px; font-size: 12px;
   border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
