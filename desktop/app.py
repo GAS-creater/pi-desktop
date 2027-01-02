@@ -77,6 +77,41 @@ except Exception:
 PORT = int(os.environ.get("PI_DESK_PORT", "8900"))
 HOST = "127.0.0.1"
 URL = f"http://{HOST}:{PORT}"
+
+
+def _configure_webview2_args() -> str:
+    """禁用 WebView2 原生遮挡检测：窗口隐藏到托盘/被遮挡时渲染进程会被挂起，
+    恢复后偶发黑屏（只有手动缩放一下才重绘）。这里把相关开关合并进
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS（该环境变量优先于 pywebview 自己写的
+    AdditionalBrowserArguments），从根源避免渲染被暂停。"""
+    want_features = ["CalculateNativeWinOcclusion", "ElasticOverscroll"]
+    want_switches = ["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"]
+    cur = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+    tokens = cur.split() if cur else []
+    features = []
+    kept = []
+    for tok in tokens:
+        if tok.startswith("--disable-features="):
+            for f in tok.split("=", 1)[1].split(","):
+                f = f.strip()
+                if f and f not in features:
+                    features.append(f)
+        else:
+            kept.append(tok)
+    for f in want_features:
+        if f not in features:
+            features.append(f)
+    for s in want_switches:
+        if s not in kept:
+            kept.append(s)
+    if features:
+        kept.append("--disable-features=" + ",".join(features))
+    val = " ".join(kept).strip()
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = val
+    return val
+
+
+WEBVIEW2_ARGS = _configure_webview2_args()
 DISTRO = os.environ.get("PI_DESK_DISTRO", "Ubuntu")
 WSL_DIR = os.environ.get("PI_DESK_WSL_DIR", "/home/gas/pi-project/pi-desktop")
 WSL_USER = os.environ.get("PI_DESK_WSL_USER", "gas")
@@ -1602,6 +1637,7 @@ _TRAY = {
     "hotkey_registered": False,
     "hotkey_error": None,
     "hidden_to_tray": False,
+    "taskbar_created": None,
 }
 _QUITTING = False
 _TRAY_STOP = threading.Event()
@@ -1654,6 +1690,8 @@ def _win32_api():
     user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
     user32.RegisterHotKey.restype = ctypes.c_int
     user32.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+    user32.RegisterWindowMessageW.restype = ctypes.c_uint
+    user32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
     user32.UnregisterHotKey.restype = ctypes.c_int
     user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
@@ -1734,16 +1772,70 @@ def _action_to_js(action):
     return ""
 
 
+def _redraw_main_window(win, delay: float = 0.0) -> None:
+    """恢复/显示后主动触发一次 WebView2 重新布局与重绘，兜底偶发黑屏。"""
+    def _kick():
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            form = getattr(win, "native", None)
+        except Exception:
+            form = None
+        if form is None:
+            return
+        try:
+            import clr  # noqa: F401  pywebview 已加载 .NET 运行时
+            from System import Action
+
+            def _do():
+                try:
+                    form.PerformLayout()
+                    wv = getattr(form, "webview", None)
+                    if wv is not None:
+                        try:
+                            from System.Drawing import Rectangle
+                            r = form.ClientRectangle
+                            if r.Width > 1 and r.Height > 1:
+                                # 轻微改一次 Bounds 再还原，强制 WebView2 重算 RenderedWebViewBounds
+                                wv.Bounds = Rectangle(0, 0, r.Width, r.Height - 1)
+                                wv.Bounds = Rectangle(0, 0, r.Width, r.Height)
+                        except Exception:
+                            pass
+                        try:
+                            wv.Visible = True
+                            wv.Invalidate()
+                        except Exception:
+                            pass
+                    form.Invalidate()
+                except Exception:
+                    pass
+
+            if form.InvokeRequired:
+                form.BeginInvoke(Action(_do))
+            else:
+                _do()
+        except Exception as e:
+            log("窗口重绘唤醒失败（忽略）:", e)
+
+    threading.Thread(target=_kick, name="webview-redraw", daemon=True).start()
+
+
 def _focus_main(action=None, run_js: bool = True) -> None:
     """把主窗口拉到前台（最小化托盘/隐藏时一并唤回）；需要时异步回调前端 JS。"""
     win = _TRAY.get("win")
     hwnd = _TRAY.get("main_hwnd")
-    if win is not None and hasattr(win, "show"):
+    was_hidden = bool(_TRAY.get("hidden_to_tray"))
+    if hwnd:
         try:
-            if _TRAY.get("hidden_to_tray"):
-                win.show()
+            user32, _s, _k = _win32_api()
+            was_hidden = was_hidden or not user32.IsWindowVisible(hwnd)
         except Exception:
             pass
+    if win is not None and hasattr(win, "show") and was_hidden:
+        try:
+            win.show()
+        except Exception as e:
+            log("显示主窗口失败，改用原生 ShowWindow:", e)
     if hwnd:
         try:
             user32, _s, _k = _win32_api()
@@ -1752,6 +1844,10 @@ def _focus_main(action=None, run_js: bool = True) -> None:
         except Exception as e:
             log("托盘唤醒窗口失败:", e)
     _TRAY["hidden_to_tray"] = False
+    if win is not None:
+        # 恢复后连续两次轻量重绘（覆盖显示瞬间 + WebView2 初始化/恢复时序）
+        _redraw_main_window(win, 0.08)
+        _redraw_main_window(win, 0.45)
     if win and action and run_js:
         try:
             js = _action_to_js(action)
@@ -1920,6 +2016,14 @@ def _tray_wndproc(hwnd, msg, wparam, lparam):
                 act = _TRAY.get("click_action")
                 _TRAY["click_action"] = None
                 _focus_main(act)
+            return 0
+        if _TRAY.get("taskbar_created") and msg == _TRAY["taskbar_created"]:
+            # 资源管理器 / 第三方任务栏（如 Smooth）重新创建任务栏时，把托盘图标重新登记一次
+            try:
+                nid = _tray_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
+                shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+            except Exception as e:
+                log("托盘图标重建失败:", e)
             return 0
         if msg == WM_COMMAND:
             cmd = int(wparam) & 0xFFFF
@@ -2147,6 +2251,10 @@ def _tray_thread_main() -> None:
             log("托盘窗口创建失败，跳过托盘")
             return
         _TRAY["hwnd"] = hwnd
+        try:
+            _TRAY["taskbar_created"] = user32.RegisterWindowMessageW("TaskbarCreated")
+        except Exception:
+            _TRAY["taskbar_created"] = None
         nid = _tray_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
             log("托盘图标添加失败")
@@ -2692,6 +2800,7 @@ def main():
     w, h, x, y = load_geom()
     w, h, x, y, scale = resolve_window_geom(w, h, x, y)
     log(f"窗口 {w}x{h} @ ({x},{y})，显示器={len(_monitor_list())}，DPI 缩放 {scale}")
+    log("WebView2 浏览器参数:", WEBVIEW2_ARGS)
 
     try:
         import webview  # 延迟 import：让上面的 wsl.exe 先跑起来
@@ -2737,6 +2846,15 @@ def main():
         win.events.loaded += on_loaded
     except Exception as e:
         log("绑定 loaded 事件失败（拖放真实路径可能不可用）:", e)
+
+    def on_restored():
+        # 从最小化/最大化恢复时也兜底重绘，避免偶发黑屏
+        _redraw_main_window(win, 0.05)
+
+    try:
+        win.events.restored += on_restored
+    except Exception as e:
+        log("绑定 restored 事件失败:", e)
 
     def on_closing():
         # 关闭到托盘：隐藏窗口，后端与桌宠保持运行；托盘「退出」或设置=exit 时真正退出
